@@ -318,8 +318,9 @@ class GetTemplateConnections(
             del self.obs_info
 
         if not config.useDcrCorrection:
-            self.outputs.remove("dcrCorrectionCatalog")
-            self.outputs.remove("throughput")
+            self.inputs.remove("visitInfo")
+            self.inputs.remove("dcrCorrectionCatalogs")
+            self.inputs.remove("throughput")
 
 
 class GetTemplateConfig(
@@ -486,6 +487,21 @@ class GetTemplateConfig(
         default=False,
         doc="Use the DCR catalog to correct the shape of included sources",
     )
+    dcrModelScale = pexConfig.Field(
+        dtype=float,
+        default=1,
+        doc="Fudge scaling factor of the model",
+    )
+    dcrScale = pexConfig.Field(
+        dtype=float,
+        default=1,
+        doc="Fudge scaling factor of the shift",
+    )
+    dcrWavelengthShift = pexConfig.Field(
+        dtype=float,
+        default=0,
+        doc="Fudge shift of the effective wavelength",
+    )
 
     def setDefaults(self):
         # Use a smaller cache: per SeparableKernel.computeCache, this should
@@ -567,10 +583,12 @@ class GetTemplateTask(pipeBase.PipelineTask):
             throughput = fitThroughput(inputs.pop("throughput"))
             self.effectiveWavelength = throughput.effectiveWavelength
             self.bandwidth = throughput.bandwidth
+            visitInfo = inputs.pop("visitInfo")
         else:
             dcrCorrectionCatalogs = None
             self.effectiveWavelength = None
             self.bandwidth = None
+            visitInfo = None
 
         # This should not happen with a properly configured execution context.
         assert not inputs, "runQuantum got more inputs than expected"
@@ -585,7 +603,8 @@ class GetTemplateTask(pipeBase.PipelineTask):
             physical_filter=physical_filter,
             visit=outputRefs.template.dataId["visit"],
             instrument=butlerQC.quantum.dataId["instrument"],
-            dcrCorrectionCatalogs=results.dcrCorrectionCatalogs,
+            visitInfo=visitInfo,
+            dcrCorrectionHandles=results.dcrCorrectionCatalogs,
         )
         if self.config.output_image_type == "future":
             dataId = butlerQC.quantum.dataId
@@ -893,7 +912,8 @@ class GetTemplateTask(pipeBase.PipelineTask):
         for tract in coaddExposureHandles:
             dcrCorrectionHandlesTract = dcrCorrectionHandles[tract] if self.config.useDcrCorrection else None
             maskedImages, catalog, totalBox, coaddInputs = self._makeExposureCatalog(
-                coaddExposureHandles[tract], dataIds[tract], templateInstrument, dcrCorrectionHandlesTract,
+                coaddExposureHandles[tract], dataIds[tract], templateInstrument, visitInfo,
+                dcrCorrectionHandlesTract,
             )
             if len(catalog) == 0:
                 # Every coadd in this tract was dropped for its instrument.
@@ -1476,9 +1496,9 @@ class GetTemplateTask(pipeBase.PipelineTask):
         return label or _UNKNOWN_INSTRUMENT
 
     def _makeExposureCatalog(self, exposureRefs, dataIds, instrument=_UNKNOWN_INSTRUMENT,
-                             dcrCorrectionRefs=None):
+                             visitInfo=None, dcrCorrectionRefs=None):
         """Make an exposure catalog for one tract.
-        
+
         Parameters
         ----------
         exposureRefs : `list` of [`lsst.daf.butler.DeferredDatasetHandle` of \
@@ -1530,7 +1550,7 @@ class GetTemplateTask(pipeBase.PipelineTask):
                 continue
             keptCoaddInputs.append(coaddInputs)
             if self.config.useDcrCorrection:
-                images[dataId] = self.applyDcr(coadd, dcrCatalog)
+                images[dataId] = self.applyDcr(coadd, visitInfo, dcrCatalog).maskedImage
             else:
                 images[dataId] = coadd.maskedImage
             bbox = coadd.getBBox()
@@ -1700,31 +1720,35 @@ class GetTemplateTask(pipeBase.PipelineTask):
         self.log.info("Approximated the template PSF with a Gaussian of sigma %.3f pixels.", sigma)
         return afwDetection.GaussianPsf(size, size, sigma)
 
-    def applyDcr(self, exposure, dcrCatalog):
+    def applyDcr(self, coadd, visitInfo, dcrCatalog):
         """Summary
-        
+
         Parameters
         ----------
-        exposure : TYPE
+        coadd : TYPE
             Description
         dcrCatalog : TYPE
             Description
         """
         nSubfilters = None
-        for recId in dcrCatalog:
-            dcrShift = calculateDcr(exposure.visitInfo, self.wcs, self.effectiveWavelength, self.bandwidth,
-                                    nSubfilters, bbox=exposure.getBBox())
+        for dcrRecord in dcrCatalog:
             if nSubfilters is None:
-                nSubfilters = dcrCatalog[recId]['numSubfilters']
-            bbox = dcrCatalog[recId].getFootprint().getBBox()
-            # flux = dcrCatalog[recId]['modelFlux']
-            model = dcrCatalog[recId].getFootprint().extractImage().array
-                
-            exposure[bbox].image.array -= model
+                nSubfilters = int(dcrRecord['numSubfilters'])
+            wl_use = self.effectiveWavelength - self.config.dcrWavelengthShift
+            dcrShift = calculateDcr(visitInfo, coadd.wcs, wl_use, self.bandwidth,
+                                    nSubfilters, bbox=coadd.getBBox())
+            bbox = dcrRecord.getFootprint().getBBox()
+            # flux = dcrRecord['modelFlux']
+            model = dcrRecord.getFootprint().extractImage().array
+            model *= self.config.dcrModelScale
+
+            coadd[bbox].image.array -= model
             for subfilter, shift in enumerate(dcrShift):
-                subFlux = dcrCatalog[recId][f'subfilterWeight_{subfilter}']
-                shiftedCutout = ndimage.shift(model, shift)
-                exposure[bbox].image.array += subFlux*shiftedCutout
+                shift2 = (sh*self.config.dcrScale for sh in shift)
+                subFlux = dcrRecord[f'subfilterWeight_{subfilter}']
+                shiftedCutout = ndimage.shift(model, shift2)
+                coadd[bbox].image.array += subFlux*shiftedCutout
+        return coadd
 
 
 class GetDcrTemplateConnections(
