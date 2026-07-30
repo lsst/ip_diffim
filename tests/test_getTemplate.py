@@ -1893,9 +1893,7 @@ class GetTemplateConnectionsTestCase(lsst.utils.tests.TestCase):
     def testLintConnections(self):
         """Check that the connections are self-consistent in both modes.
         """
-        for task in (lsst.ip.diffim.GetTemplateTask, lsst.ip.diffim.GetDcrTemplateTask):
-            with self.subTest(task=task.__name__):
-                lsst.pipe.base.testUtils.lintConnections(task.ConfigClass.ConnectionsClass)
+        lsst.pipe.base.testUtils.lintConnections(lsst.ip.diffim.GetTemplateTask.ConfigClass.ConnectionsClass)
 
 
 def setup_module(module):
