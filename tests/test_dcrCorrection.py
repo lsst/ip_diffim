@@ -337,13 +337,7 @@ class DcrCorrectionTestCase(lsst.utils.tests.TestCase):
                 self.assertEqual(not np.array_equal(before, after), corrected)
 
     def testNonFiniteWeights(self):
-        """A NaN or infinite weight must fail the check on the weight sum.
-
-        Every direct comparison with NaN is False, so this only holds if the
-        comparison is written to reject rather than to accept. The correction
-        built from such a weight would be non-finite and so would be caught by
-        the last guard anyway, hence the check on which one rejected it.
-        """
+        """A NaN or infinite weight must fail the check on the weight sum."""
         for badValue in (np.nan, np.inf):
             with self.subTest(value=badValue):
                 weights = SUBFILTER_WEIGHTS.copy()
