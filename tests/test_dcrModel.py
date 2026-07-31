@@ -21,6 +21,7 @@
 
 from astropy import units as u
 from astropy.coordinates import SkyCoord, EarthLocation, Angle
+from astropy.table import Table
 from astropy.time import Time
 import numpy as np
 from scipy import ndimage
@@ -34,7 +35,7 @@ import lsst.afw.math as afwMath
 import lsst.geom as geom
 from lsst.geom import arcseconds, degrees, radians, arcminutes
 from lsst.ip.diffim.dcrModel import (DcrModel, calculateDcr, calculateImageParallacticAngle,
-                                     applyDcr, wavelengthGenerator)
+                                     applyDcr, fitThroughput, wavelengthGenerator)
 from lsst.obs.base import MakeRawVisitInfoViaObsInfo
 from lsst.meas.algorithms.testUtils import plantSources
 import lsst.utils.tests
@@ -569,6 +570,109 @@ def calculateAstropyDcr(visitInfo, wcs, effectiveWavelength, bandwidth, dcrNumSu
         x1, y1 = wcs.skyToPixel(geom.SpherePoint(ra1, dec1))
         dcrShift.append((y1-y0, x1-x0))
     return dcrShift
+
+
+class FitThroughputTestCase(lsst.utils.tests.TestCase):
+    """Tests of measuring the effective wavelength and bandwidth of a filter
+    from its throughput curve.
+    """
+    def makeTrapezoid(self, low=400., high=550., taper=20., step=0.5, peak=1.):
+        """Make a trapezoidal throughput curve.
+
+        The ramps are centered on ``low`` and ``high``, so the curve passes
+        through half of its maximum at exactly those wavelengths and the FWHM
+        is exactly ``high - low``. The curve is symmetric, so the
+        throughput-weighted mean wavelength is exactly ``(low + high)/2``.
+        """
+        wavelengths = np.arange(300., 1100. + step/2, step)
+        throughput = np.zeros_like(wavelengths)
+        riseStart, riseEnd = low - taper/2, low + taper/2
+        fallStart, fallEnd = high - taper/2, high + taper/2
+        flat = (wavelengths >= riseEnd) & (wavelengths <= fallStart)
+        throughput[flat] = peak
+        rise = (wavelengths > riseStart) & (wavelengths < riseEnd)
+        throughput[rise] = peak*(wavelengths[rise] - riseStart)/taper
+        fall = (wavelengths > fallStart) & (wavelengths < fallEnd)
+        throughput[fall] = peak*(fallEnd - wavelengths[fall])/taper
+        return wavelengths, throughput
+
+    def testAnalyticThroughput(self):
+        """The measured values match a curve with a known FWHM and midpoint."""
+        low, high = 400., 550.
+        wavelengths, throughput = self.makeTrapezoid(low=low, high=high)
+        table = Table({"wavelength": wavelengths*u.nm, "throughput": throughput})
+        result = fitThroughput(table)
+        self.assertFloatsAlmostEqual(result.bandwidth, high - low, atol=1e-9)
+        self.assertFloatsAlmostEqual(result.effectiveWavelength, (high + low)/2, rtol=1e-6)
+
+    def testWavelengthUnitsConverted(self):
+        """The same curve gives the same answer in nm, Angstroms, or with no
+        units at all.
+        """
+        wavelengths, throughput = self.makeTrapezoid()
+        reference = fitThroughput(Table({"wavelength": wavelengths*u.nm,
+                                         "throughput": throughput}))
+        for label, column in (("Angstrom", (wavelengths*10)*u.AA),
+                              ("unitless", wavelengths)):
+            with self.subTest(units=label):
+                result = fitThroughput(Table({"wavelength": column, "throughput": throughput}))
+                self.assertFloatsAlmostEqual(result.effectiveWavelength,
+                                             reference.effectiveWavelength, rtol=1e-12)
+                self.assertFloatsAlmostEqual(result.bandwidth, reference.bandwidth, rtol=1e-12)
+
+    def testThroughputScaleInvariant(self):
+        """Both measurements are invariant under a rescaling of the curve."""
+        wavelengths, throughput = self.makeTrapezoid(peak=1.)
+        reference = fitThroughput(Table({"wavelength": wavelengths*u.nm,
+                                         "throughput": throughput}))
+        for scale in (100., 1e-3):
+            with self.subTest(scale=scale):
+                result = fitThroughput(Table({"wavelength": wavelengths*u.nm,
+                                              "throughput": throughput*scale}))
+                self.assertFloatsAlmostEqual(result.effectiveWavelength,
+                                             reference.effectiveWavelength, rtol=1e-12)
+                self.assertFloatsAlmostEqual(result.bandwidth, reference.bandwidth, rtol=1e-12)
+
+    def testSecondaryLobeIgnored(self):
+        """A red leak above the half maximum does not inflate the bandwidth.
+
+        The half maximum must be found on either side of the peak, rather than
+        by taking the extremes of everything above it.
+        """
+        low, high = 400., 550.
+        wavelengths, throughput = self.makeTrapezoid(low=low, high=high)
+        leak = (wavelengths > 895.) & (wavelengths < 905.)
+        throughput[leak] = 0.6*np.max(throughput)
+        result = fitThroughput(Table({"wavelength": wavelengths*u.nm, "throughput": throughput}))
+        self.assertFloatsAlmostEqual(result.bandwidth, high - low, atol=1e-9)
+
+    def testAsymmetricBand(self):
+        """The effective wavelength is the throughput-weighted mean, which for
+        an asymmetric curve is not the midpoint of the band.
+        """
+        low, high = 400., 550.
+        wavelengths, throughput = self.makeTrapezoid(low=low, high=high)
+        symmetric = fitThroughput(Table({"wavelength": wavelengths*u.nm,
+                                         "throughput": throughput}))
+        # Suppress the blue half of the band, pulling the mean redward.
+        midpoint = (low + high)/2
+        throughput[wavelengths < midpoint] *= 0.4
+        result = fitThroughput(Table({"wavelength": wavelengths*u.nm, "throughput": throughput}))
+        self.assertGreater(result.effectiveWavelength, symmetric.effectiveWavelength)
+        # The suppressed half now falls below half of the maximum, so the
+        # measured bandwidth covers only the un-suppressed half of the band.
+        self.assertFloatsAlmostEqual(result.bandwidth, high - midpoint, atol=1e-9)
+
+    def testDegenerateThroughput(self):
+        """An empty or everywhere-zero curve cannot be fit."""
+        wavelengths, throughput = self.makeTrapezoid()
+        for label, table in (
+            ("empty", Table({"wavelength": np.array([]), "throughput": np.array([])})),
+            ("all zero", Table({"wavelength": wavelengths, "throughput": np.zeros_like(throughput)})),
+        ):
+            with self.subTest(case=label):
+                with self.assertRaises(ValueError):
+                    fitThroughput(table)
 
 
 class MyMemoryTestCase(lsst.utils.tests.MemoryTestCase):

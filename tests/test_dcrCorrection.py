@@ -1,0 +1,454 @@
+# This file is part of ip_diffim.
+#
+# Developed for the LSST Data Management System.
+# This product includes software developed by the LSST Project
+# (https://www.lsst.org).
+# See the COPYRIGHT file at the top-level directory of this distribution
+# for details of code ownership.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+"""Tests of applying a DCR correction catalog when building a template.
+
+The catalogs used here are built by hand rather than by running
+``CalculateDcrCorrectionTask``, so that the expected result of the correction is
+known analytically. The round trip from that task into this one is tested in
+drp_tasks.
+"""
+import unittest
+
+import numpy as np
+from scipy import ndimage
+
+import lsst.afw.coord as afwCoord
+import lsst.afw.detection as afwDet
+import lsst.afw.image as afwImage
+import lsst.afw.table as afwTable
+from lsst.afw.geom import SpanSet, Stencil, makeSkyWcs
+from lsst.daf.base import DateTime
+import lsst.geom as geom
+from lsst.geom import degrees
+from lsst.ip.diffim.dcrModel import calculateDcr
+from lsst.ip.diffim.getTemplate import GetTemplateConfig, GetTemplateTask
+import lsst.utils.tests
+
+
+# LSST g band, using the same values as test_dcrModel.
+EFFECTIVE_WAVELENGTH = 476.31
+BANDWIDTH = 552. - 405.
+N_SUBFILTERS = 3
+# The sub-band flux fractions of the simulated source. These must sum to one,
+# or `applyDcr` will refuse to correct the source.
+SUBFILTER_WEIGHTS = np.array([0.45, 0.33, 0.22])
+SOURCE_FLUX = 1000.
+PIXEL_SCALE = 0.2  # arcseconds/pixel
+PSF_SIGMA = 1.5  # pixels
+BACKGROUND = 10.
+
+
+def makeVisitInfo(elevation, hourAngle):
+    """Make a visitInfo for an observation at a given elevation.
+
+    Parameters
+    ----------
+    elevation : `float`
+        Elevation of the observation, in degrees.
+    hourAngle : `float`
+        Earth rotation angle of the observation, in degrees. Varying this
+        varies the parallactic angle, and so the direction of the DCR.
+
+    Returns
+    -------
+    visitInfo : `lsst.afw.image.VisitInfo`
+    """
+    return afwImage.VisitInfo(
+        boresightAzAlt=geom.SpherePoint(120*degrees, elevation*degrees),
+        boresightRaDec=geom.SpherePoint(0*degrees, 0*degrees),
+        era=hourAngle*degrees,
+        boresightRotAngle=0*degrees,
+        observatory=afwCoord.Observatory(-70.749417*degrees, -30.244633*degrees, 2663.),
+        # Note that the pressure is in pascals, not millibars.
+        weather=afwCoord.Weather(11.5, 73892., 20.),
+        date=DateTime(60000., DateTime.MJD, DateTime.TAI),
+    )
+
+
+class DcrCorrectionTestCase(lsst.utils.tests.TestCase):
+    """Tests of `GetTemplateTask.applyDcr`.
+
+    A single point source is simulated as it would appear in each of a set of
+    template visits and in one science visit. The coadd is the weighted mean of
+    the template visits, so the correction has a known target: the appearance of
+    the source in the science visit.
+    """
+    def setUp(self):
+        self.size = 80
+        self.bbox = geom.Box2I(geom.Point2I(0, 0), geom.Extent2I(self.size, self.size))
+        self.center = geom.Point2D(self.size//2, self.size//2)
+        # The model footprints of the DCR correction catalog are square boxes
+        # centered on the source, as produced by `CalculateDcrCorrectionTask`.
+        self.footprintBox = geom.Box2I.makeCenteredBox(center=self.center,
+                                                       size=geom.Extent2I(35, 35))
+        self.wcs = makeSkyWcs(self.center, geom.SpherePoint(0*degrees, 0*degrees),
+                              np.array([[-PIXEL_SCALE/3600, 0], [0, PIXEL_SCALE/3600]]))
+
+        yy, xx = np.mgrid[0:self.size, 0:self.size]
+        psf = np.exp(-((xx - self.center.getX())**2 + (yy - self.center.getY())**2)/(2*PSF_SIGMA**2))
+        self.psf = psf/psf.sum()
+
+        # A spread of airmass and parallactic angle, as a real coadd would have.
+        self.templateVisitInfos = [makeVisitInfo(elevation, hourAngle)
+                                   for elevation in (60., 45., 35.)
+                                   for hourAngle in (20., 90., 150.)]
+        self.scienceVisitInfo = makeVisitInfo(40., 100.)
+
+        # The three models the correction relates: the source as it appears in
+        # the coadd, the same source with no DCR applied, and the source as it
+        # appears in the science visit.
+        self.smearedModel = SOURCE_FLUX*np.mean([self._smear(visitInfo)
+                                                 for visitInfo in self.templateVisitInfos], axis=0)
+        self.unshiftedModel = SOURCE_FLUX*self.psf
+        self.truth = SOURCE_FLUX*self._smear(self.scienceVisitInfo)
+
+    def _dcrShift(self, visitInfo):
+        return calculateDcr(visitInfo, self.wcs, EFFECTIVE_WAVELENGTH, BANDWIDTH, N_SUBFILTERS)
+
+    def _smear(self, visitInfo):
+        """The unit-flux appearance of the source in one visit."""
+        return sum(weight*ndimage.shift(self.psf, shift)
+                   for weight, shift in zip(SUBFILTER_WEIGHTS, self._dcrShift(visitInfo)))
+
+    def makeCoadd(self, bbox=None):
+        """A coadd containing the DCR-smeared source on a flat background."""
+        bbox = self.bbox if bbox is None else bbox
+        coadd = afwImage.ExposureF(bbox)
+        coadd.image.array[:] = BACKGROUND
+        coadd.image.array += self.smearedModel[bbox.getBeginY():bbox.getEndY(),
+                                               bbox.getBeginX():bbox.getEndX()]
+        coadd.variance.array[:] = 1.
+        coadd.setWcs(self.wcs)
+        return coadd
+
+    def makeSchema(self, nSubfilters=N_SUBFILTERS):
+        schema = afwTable.SourceTable.makeMinimalSchema()
+        schema.addField("numSubfilters", "F", doc="Number of DCR subfilters.")
+        schema.addField("isCoaddModel", "Flag", doc="Is this the model of the source in the coadd?")
+        for subfilter in range(nSubfilters):
+            schema.addField(f"subfilterWeight_{subfilter}", "F", doc="Sub-band flux fraction.")
+        return schema
+
+    def makeFootprint(self, array, spans=None, bbox=None):
+        """A heavy footprint holding ``array`` over the model bounding box."""
+        bbox = self.footprintBox if bbox is None else bbox
+        maskedImage = afwImage.MaskedImageF(self.bbox)
+        maskedImage.image.array[:] = array
+        spans = SpanSet(bbox) if spans is None else spans
+        return afwDet.HeavyFootprintF(afwDet.Footprint(spans), maskedImage)
+
+    def makeCatalog(self, weights=SUBFILTER_WEIGHTS, unshifted=None, smeared=None,
+                    paired=True, spans=None, coaddSpans=None, nSubfilters=N_SUBFILTERS,
+                    sourceId=7):
+        """A DCR correction catalog holding one source.
+
+        Each source is a pair of records sharing an id: one holding the
+        un-shifted model and one, flagged ``isCoaddModel``, holding the model of
+        the source as it appears in the coadd.
+        """
+        unshifted = self.unshiftedModel if unshifted is None else unshifted
+        smeared = self.smearedModel if smeared is None else smeared
+        catalog = afwTable.SourceCatalog(self.makeSchema(nSubfilters))
+        kinds = [(False, unshifted, spans)]
+        if paired:
+            kinds.append((True, smeared, coaddSpans if coaddSpans is not None else spans))
+        for isCoaddModel, array, recordSpans in kinds:
+            record = catalog.addNew()
+            record.setId(sourceId)
+            record["isCoaddModel"] = isCoaddModel
+            record["numSubfilters"] = nSubfilters
+            for subfilter, weight in enumerate(weights):
+                record[f"subfilterWeight_{subfilter}"] = weight
+            record.setFootprint(self.makeFootprint(array, spans=recordSpans))
+        return catalog
+
+    def makeTask(self, **configOverrides):
+        config = GetTemplateConfig()
+        config.useDcrCorrection = True
+        for name, value in configOverrides.items():
+            setattr(config, name, value)
+        return GetTemplateTask(config=config)
+
+    def applyDcr(self, catalog, coadd=None, task=None, visitInfo=None):
+        """Apply a correction and return the coadd image before and after."""
+        coadd = self.makeCoadd() if coadd is None else coadd
+        task = self.makeTask() if task is None else task
+        visitInfo = self.scienceVisitInfo if visitInfo is None else visitInfo
+        before = coadd.image.array.copy()
+        task.applyDcr(coadd, visitInfo, catalog, EFFECTIVE_WAVELENGTH, BANDWIDTH)
+        return before, coadd.image.array
+
+    def matchedFilterResidual(self, image):
+        """Significance of the difference between an image and the truth.
+
+        The residual is correlated with the PSF, since that is the scale on
+        which a residual would be detected as a spurious source, and is reported
+        as a fraction of the flux of the source.
+        """
+        box = self.footprintBox
+        region = (slice(box.getBeginY(), box.getEndY()), slice(box.getBeginX(), box.getEndX()))
+        residual = (image - BACKGROUND - self.truth)[region]
+        kernel = self.psf[region]
+        kernel = kernel/np.sqrt((kernel**2).sum())
+        return np.abs(ndimage.correlate(residual, kernel, mode="constant")).max()/SOURCE_FLUX
+
+    def assertUncorrected(self, before, after):
+        self.assertImagesEqual(afwImage.ImageF(before), afwImage.ImageF(after))
+
+    def assertSkipped(self, catalog, reason, **kwargs):
+        """Apply a correction that should be skipped, and check why.
+
+        Several different guards can leave a source uncorrected, so asserting
+        that the coadd is unchanged is not enough on its own to show that the
+        intended one rejected it.
+        """
+        with self.assertLogs("lsst.getTemplate", level="WARNING") as logs:
+            before, after = self.applyDcr(catalog, **kwargs)
+        self.assertUncorrected(before, after)
+        self.assertTrue(np.all(np.isfinite(after)))
+        self.assertTrue(any(reason in message for message in logs.output),
+                        msg=f"{reason!r} not found in {logs.output}")
+
+    # -----------------------------------------------------------------
+    # Correctness
+    # -----------------------------------------------------------------
+    def testCorrectsToScienceVisit(self):
+        """The corrected coadd matches the appearance of the source in the
+        science visit.
+
+        This is what distinguishes correcting with the un-shifted model from
+        re-shifting the model of the source in the coadd, which would apply the
+        DCR of the template visits and of the science visit on top of each
+        other.
+        """
+        before, after = self.applyDcr(self.makeCatalog())
+        self.assertLess(self.matchedFilterResidual(after), 1e-6)
+        self.assertLess(self.matchedFilterResidual(after), self.matchedFilterResidual(before)/100)
+
+    def testFluxConserved(self):
+        """Redistributing a source between subfilters does not change its flux.
+
+        The model is not perfectly contained in its bounding box, so a small
+        amount of flux is lost when it is shifted.
+        """
+        before, after = self.applyDcr(self.makeCatalog())
+        self.assertFloatsAlmostEqual(after.sum(), before.sum(), rtol=1e-4)
+
+    def testModelScaleInterpolates(self):
+        """``dcrModelScale`` scales the correction from none to all of it."""
+        _, full = self.applyDcr(self.makeCatalog())
+        before, none = self.applyDcr(self.makeCatalog(), task=self.makeTask(dcrModelScale=0.))
+        self.assertUncorrected(before, none)
+        _, half = self.applyDcr(self.makeCatalog(), task=self.makeTask(dcrModelScale=0.5))
+        self.assertFloatsAlmostEqual(half, before + 0.5*(full - before), atol=1e-5)
+
+    def testDcrScaleZeroIsIdentity(self):
+        """With no shift applied, the correction cancels exactly."""
+        before, after = self.applyDcr(self.makeCatalog(), task=self.makeTask(dcrScale=0.))
+        # The subtracted model is the smeared one and the added model is the
+        # un-shifted one, so this is not a no-op, but it must not move flux.
+        self.assertFloatsAlmostEqual(after.sum(), before.sum(), rtol=1e-4)
+
+    def testEmptyCatalog(self):
+        """A catalog with no sources leaves the coadd untouched."""
+        empty = afwTable.SourceCatalog(self.makeSchema())
+        before, after = self.applyDcr(empty)
+        self.assertUncorrected(before, after)
+
+    # -----------------------------------------------------------------
+    # Footprint bookkeeping
+    # -----------------------------------------------------------------
+    def testNonRectangularFootprint(self):
+        """A footprint that does not fill its bounding box introduces no NaNs.
+
+        The pixels of the bounding box that are outside the footprint must be
+        filled with zeros; the default fill value is NaN, which would spread
+        over the whole footprint when the model is shifted.
+        """
+        circle = SpanSet.fromShape(8, Stencil.CIRCLE,
+                                   offset=(int(self.center.getX()), int(self.center.getY())))
+        before, after = self.applyDcr(self.makeCatalog(spans=circle))
+        self.assertTrue(np.all(np.isfinite(after)))
+        self.assertFalse(np.array_equal(before, after))
+
+    def testFootprintStraddlingEdge(self):
+        """A model that extends past the edge of the coadd is clipped."""
+        narrow = geom.Box2I(geom.Point2I(0, 0), geom.Extent2I(self.size//2 + 4, self.size))
+        before, after = self.applyDcr(self.makeCatalog(), coadd=self.makeCoadd(bbox=narrow))
+        self.assertTrue(np.all(np.isfinite(after)))
+        self.assertFalse(np.array_equal(before, after))
+
+    def testFootprintOffCoadd(self):
+        """A model that does not overlap the coadd at all is skipped."""
+        corner = geom.Box2I(geom.Point2I(0, 0), geom.Extent2I(10, 10))
+        before, after = self.applyDcr(self.makeCatalog(), coadd=self.makeCoadd(bbox=corner))
+        self.assertUncorrected(before, after)
+
+    # -----------------------------------------------------------------
+    # Malformed input
+    # -----------------------------------------------------------------
+    def testUnpairedRecord(self):
+        """A source with no coadd model record is left uncorrected."""
+        self.assertSkipped(self.makeCatalog(paired=False), "no matching coadd model record")
+
+    def testMismatchedPairBBox(self):
+        """A pair whose two models cover different regions is left alone."""
+        shifted = geom.Box2I.makeCenteredBox(center=geom.Point2D(self.center.getX() + 3,
+                                                                 self.center.getY()),
+                                             size=geom.Extent2I(35, 35))
+        self.assertSkipped(self.makeCatalog(coaddSpans=SpanSet(shifted)),
+                           "no matching coadd model record")
+
+    def testBadWeightSum(self):
+        """Weights that do not sum to one would change the flux of the source,
+        so the source is left uncorrected.
+        """
+        for weights in ([0.3, 0.3, 0.2], [0.5, 0.4, 0.35]):
+            with self.subTest(weights=weights):
+                self.assertSkipped(self.makeCatalog(weights=weights),
+                                   "weights do not sum to one")
+
+    def testWeightSumTolerance(self):
+        """Weights are accepted or rejected either side of the tolerance."""
+        task = self.makeTask(dcrWeightTolerance=1e-3)
+        for offset, corrected in ((9e-4, True), (1.1e-3, False)):
+            with self.subTest(offset=offset):
+                weights = SUBFILTER_WEIGHTS.copy()
+                weights[0] += offset
+                before, after = self.applyDcr(self.makeCatalog(weights=weights), task=task)
+                self.assertEqual(not np.array_equal(before, after), corrected)
+
+    def testNonFiniteWeights(self):
+        """A NaN or infinite weight must fail the check on the weight sum.
+
+        Every direct comparison with NaN is False, so this only holds if the
+        comparison is written to reject rather than to accept. The correction
+        built from such a weight would be non-finite and so would be caught by
+        the last guard anyway, hence the check on which one rejected it.
+        """
+        for badValue in (np.nan, np.inf):
+            with self.subTest(value=badValue):
+                weights = SUBFILTER_WEIGHTS.copy()
+                weights[1] = badValue
+                self.assertSkipped(self.makeCatalog(weights=weights),
+                                   "weights do not sum to one")
+
+    def testNonFiniteModel(self):
+        """A single bad pixel in a model does not reach the coadd."""
+        for isCoaddModel in (False, True):
+            with self.subTest(isCoaddModel=isCoaddModel):
+                bad = (self.smearedModel if isCoaddModel else self.unshiftedModel).copy()
+                bad[int(self.center.getY()), int(self.center.getX())] = np.nan
+                kwargs = {"smeared": bad} if isCoaddModel else {"unshifted": bad}
+                self.assertSkipped(self.makeCatalog(**kwargs), "was not finite")
+
+    def testNonFiniteWavelength(self):
+        """Filter parameters that give non-finite shifts stop the correction."""
+        coadd = self.makeCoadd()
+        before = coadd.image.array.copy()
+        with self.assertLogs("lsst.getTemplate", level="WARNING") as logs:
+            self.makeTask().applyDcr(coadd, self.scienceVisitInfo, self.makeCatalog(),
+                                     np.nan, BANDWIDTH)
+        self.assertUncorrected(before, coadd.image.array)
+        self.assertTrue(any("DCR shifts are not all finite" in message for message in logs.output))
+
+    def testMixedGoodAndBad(self):
+        """A malformed source does not stop the others being corrected."""
+        good = self.makeCatalog(sourceId=1)
+        bad = self.makeCatalog(weights=[0.3, 0.3, 0.2], sourceId=2)
+        combined = afwTable.SourceCatalog(self.makeSchema())
+        combined.extend(good)
+        combined.extend(bad)
+        before, after = self.applyDcr(combined)
+        _, onlyGood = self.applyDcr(good)
+        self.assertFloatsAlmostEqual(after, onlyGood, atol=1e-6)
+
+    # -----------------------------------------------------------------
+    # Reading the number of subfilters
+    # -----------------------------------------------------------------
+    def testGetNumSubfilters(self):
+        """The number of subfilters is read from the catalog."""
+        task = self.makeTask()
+        self.assertEqual(task._getNumSubfilters(self.makeCatalog()), N_SUBFILTERS)
+
+    def testMixedNumSubfilters(self):
+        """Records that disagree about the number of subfilters are an error."""
+        catalog = self.makeCatalog()
+        catalog[1]["numSubfilters"] = N_SUBFILTERS - 1
+        with self.assertRaises(RuntimeError):
+            self.makeTask()._getNumSubfilters(catalog)
+
+    def testMissingWeightField(self):
+        """A catalog missing one of its weight columns is an error."""
+        catalog = self.makeCatalog(weights=SUBFILTER_WEIGHTS[:2], nSubfilters=2)
+        for record in catalog:
+            record["numSubfilters"] = N_SUBFILTERS
+        with self.assertRaises(RuntimeError):
+            self.makeTask()._getNumSubfilters(catalog)
+
+
+class DcrCorrectionInterfaceTestCase(lsst.utils.tests.TestCase):
+    """Tests of the task interface around the DCR correction."""
+
+    def testConnectionsDcrOff(self):
+        """With the correction disabled, the DCR inputs are not requested."""
+        config = GetTemplateConfig()
+        connections = config.connections.ConnectionsClass(config=config)
+        self.assertEqual(set(connections.inputs), {"detector", "wcs", "skyMap", "coaddExposures"})
+
+    def testConnectionsDcrOn(self):
+        """With the correction enabled, the DCR inputs are added."""
+        config = GetTemplateConfig()
+        config.useDcrCorrection = True
+        connections = config.connections.ConnectionsClass(config=config)
+        self.assertEqual(set(connections.inputs),
+                         {"detector", "wcs", "skyMap", "coaddExposures",
+                          "visitInfo", "throughput", "dcrCorrectionCatalogs"})
+
+    def testRunRequiresFilterParameters(self):
+        """Asking for a correction without the values needed to calculate the
+        DCR is an error, rather than a correction quietly not applied.
+        """
+        config = GetTemplateConfig()
+        config.useDcrCorrection = True
+        task = GetTemplateTask(config=config)
+        supplied = {"dcrCorrectionHandles": {0: []}}
+        for name, value in (("visitInfo", makeVisitInfo(45., 100.)),
+                            ("effectiveWavelength", EFFECTIVE_WAVELENGTH),
+                            ("bandwidth", BANDWIDTH)):
+            with self.subTest(missing=name):
+                with self.assertRaises(ValueError):
+                    task.run(coaddExposureHandles={}, bbox=geom.Box2I(), wcs=None, dataIds={},
+                             physical_filter="g", **supplied)
+            supplied[name] = value
+
+
+def setup_module(module):
+    lsst.utils.tests.init()
+
+
+class MemoryTestCase(lsst.utils.tests.MemoryTestCase):
+    pass
+
+
+if __name__ == "__main__":
+    lsst.utils.tests.init()
+    unittest.main()
