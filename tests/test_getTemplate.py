@@ -1896,6 +1896,93 @@ class GetTemplateConnectionsTestCase(lsst.utils.tests.TestCase):
         lsst.pipe.base.testUtils.lintConnections(lsst.ip.diffim.GetTemplateTask.ConfigClass.ConnectionsClass)
 
 
+class GetTemplateDcrCatalogTestCase(lsst.utils.tests.TestCase):
+    """Test that `getExposures` pairs each coadd patch with its DCR correction
+    catalog.
+
+    The correction of each patch is applied before the patches are stitched
+    together, so the list of catalogs must stay aligned with the list of coadds.
+    Only the data ids are needed for that, so this builds a skymap without
+    warping any images into it.
+    """
+    class Handle:
+        """A stand-in for a deferred handle, of which only the data id is used.
+        """
+        def __init__(self, dataId):
+            self.dataId = dataId
+
+        def get(self, **kwargs):
+            return None
+
+    def setUp(self):
+        self.skymap = GetTemplateTaskTestCase._makeSkymap()
+        self.wcs = self.skymap[0].getWcs()
+        self.box = lsst.geom.Box2I(lsst.geom.Point2I(0, 0), lsst.geom.Extent2I(300, 300))
+        self.dataIds = []
+        for tractId in range(4):
+            tract = self.skymap.generateTract(tractId)
+            for patchId in range(tract.num_patches.x*tract.num_patches.y):
+                self.dataIds.append(DataCoordinate.standardize({"tract": tractId,
+                                                                "patch": patchId,
+                                                                "band": "a",
+                                                                "skymap": "skymap"},
+                                                               universe=DimensionUniverse()))
+        self.task = self.makeTask()
+
+    def makeTask(self):
+        config = lsst.ip.diffim.GetTemplateConfig()
+        config.useDcrCorrection = True
+        return lsst.ip.diffim.GetTemplateTask(config=config)
+
+    def getExposures(self, dcrHandles):
+        return self.task.getExposures([self.Handle(dataId) for dataId in self.dataIds],
+                                      self.box, self.skymap, self.wcs, dcrHandles)
+
+    def assertAligned(self, result):
+        """Every catalog is either absent or the one for its own patch."""
+        used = 0
+        for tract, coaddRefs in result.coaddExposures.items():
+            catalogRefs = result.dcrCorrectionCatalogs[tract]
+            self.assertEqual(len(catalogRefs), len(coaddRefs))
+            for coaddRef, catalogRef in zip(coaddRefs, catalogRefs):
+                if catalogRef is not None:
+                    self.assertEqual(coaddRef.dataId, catalogRef.dataId)
+                    used += 1
+        self.assertGreater(len(result.dataIds), 0, "no patches overlapped, so nothing was tested")
+        return used
+
+    def testDcrCatalogAlignment(self):
+        """Every coadd is paired with the catalog of the same patch, whatever
+        order the catalogs are supplied in.
+        """
+        result = self.getExposures([self.Handle(dataId) for dataId in reversed(self.dataIds)])
+        self.assertGreater(self.assertAligned(result), 0)
+
+    def testMissingDcrCatalog(self):
+        """A patch with no correction catalog is still used, without a
+        correction, and the lists stay aligned.
+        """
+        keep = self.dataIds[0]
+        with self.assertLogs("lsst.getTemplate", level="WARNING") as logs:
+            result = self.getExposures([self.Handle(keep)])
+        self.assertTrue(any("No DCR correction catalog" in message for message in logs.output))
+        self.assertLessEqual(self.assertAligned(result), 1)
+
+    def testNoDcrCatalogs(self):
+        """With no catalogs at all, every patch is used uncorrected."""
+        with self.assertLogs("lsst.getTemplate", level="WARNING"):
+            result = self.getExposures([])
+        self.assertEqual(self.assertAligned(result), 0)
+
+    def testMakeExposureCatalogLengthMismatch(self):
+        """Catalogs that do not correspond one to one with the coadds would be
+        applied to the wrong patches, so this is an error rather than a warning.
+        """
+        handles = [self.Handle(dataId) for dataId in self.dataIds]
+        with self.assertRaises(RuntimeError):
+            self.task._makeExposureCatalog(handles, self.dataIds, dcrCorrectionRefs=[None])
+
+
 def setup_module(module):
     lsst.utils.tests.init()
 
