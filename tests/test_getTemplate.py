@@ -1955,18 +1955,21 @@ class GetTemplateDcrCatalogTestCase(lsst.utils.tests.TestCase):
         """Every coadd is paired with the catalog of the same patch, whatever
         order the catalogs are supplied in.
         """
-        result = self.getExposures([self.Handle(dataId) for dataId in reversed(self.dataIds)])
+        result = self.getExposures([self.Handle(dataId) for dataId in self.dataIds])
         self.assertGreater(self.assertAligned(result), 0)
 
+        result2 = self.getExposures([self.Handle(dataId) for dataId in reversed(self.dataIds)])
+        self.assertGreater(self.assertAligned(result2), 0)
+
     def testMissingDcrCatalog(self):
-        """A patch with no correction catalog is still used, without a
+        """A patch with no correction catalog is still used without a
         correction, and the lists stay aligned.
         """
         keep = self.dataIds[0]
         with self.assertLogs("lsst.getTemplate", level="WARNING") as logs:
             result = self.getExposures([self.Handle(keep)])
         self.assertTrue(any("No DCR correction catalog" in message for message in logs.output))
-        self.assertLessEqual(self.assertAligned(result), 1)
+        self.assertEqual(self.assertAligned(result), 1)
 
     def testNoDcrCatalogs(self):
         """With no catalogs at all, every patch is used uncorrected."""
