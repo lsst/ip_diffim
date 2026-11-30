@@ -458,6 +458,20 @@ class GetTemplateTaskTestCase(lsst.utils.tests.TestCase):
         self.patches[tract][index] = pipeBase.InMemoryDatasetHandle(coadd, storageClass="ExposureF",
                                                                     copy=True, dataId=handle.dataId)
 
+    def _addPatchSource(self, tract, index, point, flux=1e5, sigma=2.0):
+        """Replace one test patch with a copy that has a Gaussian source added
+        at ``point``, in the pixels of ``self.exposure``.
+        """
+        handle = self.patches[tract][index]
+        coadd = handle.get()
+        center = coadd.wcs.skyToPixel(self.exposure.wcs.pixelToSky(lsst.geom.Point2D(point)))
+        y, x = np.mgrid[coadd.getY0():coadd.getY0() + coadd.getHeight(),
+                        coadd.getX0():coadd.getX0() + coadd.getWidth()]
+        r2 = (x - center.x)**2 + (y - center.y)**2
+        coadd.image.array += flux*np.exp(-r2/(2*sigma**2))/(2*np.pi*sigma**2)
+        self.patches[tract][index] = pipeBase.InMemoryDatasetHandle(coadd, storageClass="ExposureF",
+                                                                    copy=True, dataId=handle.dataId)
+
     def _setDetected(self):
         """Replace the test patches with copies whose pixels are all
         DETECTED.
@@ -471,17 +485,21 @@ class GetTemplateTaskTestCase(lsst.utils.tests.TestCase):
 
     @lsst.utils.tests.methodParameters(doMask=[False, True])
     def testMaskPsfDiscontinuities(self, doMask=None):
-        """A patch whose PSF is wider than the others is kept in the template,
-        and the sources in the region only it covers are masked
-        REJECTED_TEMPLATE if doMaskPsfDiscontinuities is set.
+        """A patch whose PSF is wider than the others is kept in the template.
+        If doMaskPsfDiscontinuities is set, the DETECTED plane of the inputs
+        is replaced by detection on the template, and the source in the
+        region only that patch covers is masked REJECTED_TEMPLATE.
         """
         self._setDetected()
         self._widenPatchPsf(3, 0, sigma=2.4)
         box = lsst.geom.Box2I(lsst.geom.Point2I(200, 200), lsst.geom.Point2I(600, 600))
-        # A point covered only by tract 3 patch 0.
+        # A source covered only by tract 3 patch 0.
         onlyPatch = lsst.geom.Point2I(455, 560)
-        # A point far from tract 3 patch 0.
+        self._addPatchSource(3, 0, onlyPatch)
+        # A source far from tract 3 patch 0.
         far = lsst.geom.Point2I(300, 300)
+        # Empty sky.
+        sky = lsst.geom.Point2I(250, 250)
         config = self._makeConfig()
         config.doMaskPsfDiscontinuities = doMask
         # Enough blocks in this small template to fit the smooth model.
@@ -499,14 +517,22 @@ class GetTemplateTaskTestCase(lsst.utils.tests.TestCase):
         self.assertIn((3, 0), inputPatches)
         mask = result.template.mask
         self.assertFalse(mask[onlyPatch] & mask.getPlaneBitMask("NO_DATA"))
+        detected = mask.getPlaneBitMask("DETECTED")
+        self.assertTrue(mask[onlyPatch] & detected)
+        self.assertTrue(mask[far] & detected)
+        self.assertEqual(bool(mask[sky] & detected), not doMask)
         # The plane is only added when the task masks pixels.
         mask.addMaskPlane("REJECTED_TEMPLATE")
         rejected = mask.getPlaneBitMask("REJECTED_TEMPLATE")
         self.assertEqual(bool(mask[onlyPatch] & rejected), doMask)
         self.assertFalse(mask[far] & rejected)
         if doMask:
+            # The 9 sources of the test exposure in the template, and the
+            # added one.
+            self.assertEqual(task.metadata["nTemplateDetections"], 10)
             self.assertGreater(task.metadata["nRejectedMaskedPixels"], 0)
         else:
+            self.assertNotIn("nTemplateDetections", task.metadata)
             self.assertNotIn("nRejectedMaskedPixels", task.metadata)
 
     def testRunNoTemplate(self):
@@ -748,9 +774,14 @@ class GetTemplateTaskTestCase(lsst.utils.tests.TestCase):
                                      rtol=1e-5, ignoreNaNs=True)
 
         # Only the variance plane is touched. Nothing about the correction
-        # feeds back into how the patches are combined.
+        # feeds back into how the patches are combined. Detection on the
+        # template thresholds on the variance, so the planes it sets differ.
         self.assertImagesEqual(on.image, off.image)
-        self.assertMasksEqual(on.mask, off.mask)
+        detected = on.mask.getPlaneBitMask(["DETECTED", "DETECTED_NEGATIVE"])
+        onMask, offMask = on.mask.clone(), off.mask.clone()
+        onMask.array &= ~detected
+        offMask.array &= ~detected
+        self.assertMasksEqual(onMask, offMask)
 
         # realize() takes a noise sigma, so the original variance is 4, not 2,
         # before calibrating to nJy.
@@ -1592,6 +1623,68 @@ class PsfDiscontinuityTestCase(lsst.utils.tests.TestCase):
         for box in detected:
             template[box].mask.array |= template.mask.getPlaneBitMask("DETECTED")
         return template
+
+    def testDetectSources(self):
+        """Detection replaces the DETECTED plane and clears EDGE, and leaves
+        the image and the other mask planes unchanged.
+        """
+        sigma = 2.0
+        template = lsst.afw.image.ExposureF(self.bbox, self.wcs)
+        template.setPsf(lsst.afw.detection.GaussianPsf(21, 21, sigma))
+        rng = np.random.default_rng(42)
+        template.image.array[:] = rng.normal(size=template.image.array.shape).astype(np.float32)
+        template.variance.array[:] = 1.0
+        y, x = np.mgrid[0:self.bbox.height, 0:self.bbox.width]
+        source = lsst.geom.Point2I(600, 400)
+        r2 = (x - source.x)**2 + (y - source.y)**2
+        template.image.array += 1e4*np.exp(-r2/(2*sigma**2))/(2*np.pi*sigma**2)
+        mask = template.mask
+        mask.array[:, :500] |= mask.getPlaneBitMask("DETECTED")
+        mask.array[:, -10:] |= mask.getPlaneBitMask("EDGE")
+        mask.array[:20, :] |= mask.getPlaneBitMask("BAD")
+        changed = mask.getPlaneBitMask(["DETECTED", "DETECTED_NEGATIVE", "EDGE"])
+        before = template.clone()
+
+        self.task.detectSources(template)
+
+        np.testing.assert_array_equal(template.image.array, before.image.array)
+        np.testing.assert_array_equal(mask.array & ~changed, before.mask.array & ~changed)
+        self.assertFalse(np.any(mask.array & mask.getPlaneBitMask("EDGE")))
+        isDetected = (mask.array & mask.getPlaneBitMask("DETECTED")) != 0
+        self.assertTrue(isDetected[source.y, source.x])
+        # Only the source is detected; the input DETECTED pixels are cleared.
+        self.assertEqual(self.task.metadata["nTemplateDetections"], 1)
+        self.assertLess(isDetected.sum(), 1000)
+
+    def testDetectSourcesIgnoresNoData(self):
+        """Pixels that no input covers, which have zero image and variance,
+        are not detected, and their variance is left at zero.
+        """
+        sigma = 2.0
+        template = lsst.afw.image.ExposureF(self.bbox, self.wcs)
+        template.setPsf(lsst.afw.detection.GaussianPsf(21, 21, sigma))
+        rng = np.random.default_rng(42)
+        template.image.array[:] = rng.normal(size=template.image.array.shape).astype(np.float32)
+        template.variance.array[:] = 1.0
+        y, x = np.mgrid[0:self.bbox.height, 0:self.bbox.width]
+        source = lsst.geom.Point2I(600, 400)
+        r2 = (x - source.x)**2 + (y - source.y)**2
+        template.image.array += 1e4*np.exp(-r2/(2*sigma**2))/(2*np.pi*sigma**2)
+        # The region x >= 800 has no data, as left by the merge of the
+        # template inputs.
+        template.image.array[:, 800:] = 0.0
+        template.variance.array[:, 800:] = 0.0
+        template.mask.array[:, 800:] |= template.mask.getPlaneBitMask("NO_DATA")
+        before = template.variance.clone()
+
+        self.task.detectSources(template)
+
+        # Only the source is detected.
+        self.assertEqual(self.task.metadata["nTemplateDetections"], 1)
+        mask = template.mask
+        self.assertTrue(mask[source] & mask.getPlaneBitMask("DETECTED"))
+        self.assertFalse(np.any(mask.array[:, 800:] & mask.getPlaneBitMask("DETECTED")))
+        np.testing.assert_array_equal(template.variance.array, before.array)
 
     def testSmoothPsfMasksNothing(self):
         """A template whose inputs all cover the detector has no sources

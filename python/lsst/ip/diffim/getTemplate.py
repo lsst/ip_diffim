@@ -62,7 +62,8 @@ from lsst.ip.diffim.utils import (
     sampleCoaddPsfMoments,
     splitMaskedRegions,
 )
-from lsst.meas.algorithms import CoaddPsf, CoaddPsfConfig, SubtractBackgroundTask, ScaleVarianceTask
+from lsst.meas.algorithms import (CoaddPsf, CoaddPsfConfig, ScaleVarianceTask, SourceDetectionTask,
+                                  SubtractBackgroundTask)
 from lsst.utils.timer import timeMethod
 
 __all__ = [
@@ -412,7 +413,13 @@ class GetTemplateConfig(
         " kernel can't fit, and mask DETECTED regions in those locations?"
         " These regions will have the mask REJECTED_TEMPLATE set, which will"
         " prevent sources landing in them from being used to compute the"
-        " matching kernel and allows affected diaSources to be filtered.",
+        " matching kernel and allows affected diaSources to be filtered."
+        " A simplified form of source detection is run to set the mask plane.",
+    )
+    detection = pexConfig.ConfigurableField(
+        target=SourceDetectionTask,
+        doc="Detect sources on the template to set its DETECTED mask plane."
+        " Only used if doMaskPsfDiscontinuities is set.",
     )
     psfDiscontinuityGridStep = pexConfig.RangeField(
         dtype=int,
@@ -472,6 +479,15 @@ class GetTemplateConfig(
                                                     "NO_DATA",
                                                     ]
 
+        # Configure a simplified source detection task for the PSF
+        # discontinuity check.
+        self.detection.thresholdPolarity = "positive"
+        self.detection.reEstimateBackground = False
+        self.detection.doTempLocalBackground = False
+        # Mask only a narrow region around significant sources.
+        self.detection.thresholdValue = 10.0
+        self.detection.nSigmaToGrow = 1.0
+
 
 class GetTemplateTask(pipeBase.PipelineTask):
     ConfigClass = GetTemplateConfig
@@ -503,6 +519,8 @@ class GetTemplateTask(pipeBase.PipelineTask):
             doc="Instrument whose observations were coadded to make the template, or UNKNOWN.",
         )
         self.makeSubtask("varianceBackground")
+        if self.config.doMaskPsfDiscontinuities:
+            self.makeSubtask("detection")
 
     def runQuantum(self, butlerQC, inputRefs, outputRefs):
         inputs = butlerQC.get(inputRefs)
@@ -920,6 +938,7 @@ class GetTemplateTask(pipeBase.PipelineTask):
         # Check the template for regions likely to generate false diaSource
         # detections, based on the PSF.
         if self.config.doMaskPsfDiscontinuities:
+            self.detectSources(template)
             self.maskPsfDiscontinuities(template, coaddPsf)
 
         # Record the input coadd patches as the template's coadd inputs.
@@ -1105,6 +1124,36 @@ class GetTemplateTask(pipeBase.PipelineTask):
             threshold = self.config.highVarianceThreshold*np.nanmedian(varianceBackground)
             highVariancePix = varianceBackground > threshold
             template.mask.array[highVariancePix] |= 2**highVarianceMaskPlaneBit
+
+    def detectSources(self, template):
+        """Clear any existing detection mask planes and re-run source
+        detection.
+
+        Note that only footprints are detected and masked here; sources are not
+        measured.
+
+        Parameters
+        ----------
+        template : `lsst.afw.image.Exposure`
+            Template whose mask is modified in place. Its PSF sets the
+            detection smoothing.
+        """
+        mask = template.mask
+        # Pixels that no input covers have zero image and variance. Detection
+        # would find every one of them significant and a peak, so give them a
+        # typical variance while detecting.
+        variance = template.variance.array
+        noData = ~(variance > 0)
+        saved = variance[noData]
+        if noData.any() and not noData.all():
+            variance[noData] = np.median(variance[~noData])
+        try:
+            result = self.detection.detectFootprints(template, clearMask=True)
+        finally:
+            variance[noData] = saved
+        # Clear the EDGE mask plane that was set by detection.
+        mask.array &= ~mask.getPlaneBitMask("EDGE")
+        self.metadata["nTemplateDetections"] = result.numPos
 
     def maskPsfDiscontinuities(self, template, psf):
         """Mask the sources where the template PSF differs from a smooth model
