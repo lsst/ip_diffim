@@ -25,8 +25,7 @@
 __all__ = ["evaluateMeanPsfFwhm", "getPsfFwhm", "getKernelCenterDisplacement",
            "computeDifferenceImageMetrics", "checkMask", "setSourceFootprints",
            "record_from_obs_info", "get_difference_image_provenance",
-           "checkTemplateIsSufficient", "sampleCoaddPsfMoments", "psfShapeDeviation",
-           "splitMaskedRegions"]
+           "checkTemplateIsSufficient", "sampleCoaddPsfMoments", "psfShapeDeviation"]
 
 import itertools
 import os
@@ -35,7 +34,6 @@ import requests
 from astropy.stats import gaussian_sigma_to_fwhm
 import astropy.units as u
 import numpy as np
-import scipy.ndimage
 
 import lsst.afw.detection as afwDetection
 import lsst.afw.geom as afwGeom
@@ -841,61 +839,3 @@ def psfShapeDeviation(moments, reference):
     whiten = np.linalg.inv(np.linalg.cholesky(toMatrix(reference)))
     ratios = np.linalg.eigvalsh(whiten @ moments @ np.swapaxes(whiten, -1, -2))
     return np.max(np.abs(np.sqrt(ratios) - 1), axis=-1)
-
-
-def splitMaskedRegions(mask, size, maskName):
-    """Split the regions of a mask plane into compact subregions.
-
-    Parameters
-    ----------
-    mask : `lsst.afw.image.Mask`
-        Mask with the plane to split.
-    size : `int`
-        Largest width and height of a subregion, in pixels.
-    maskName : `str`
-        Name of the mask plane to split.
-
-    Returns
-    -------
-    rows, cols : `numpy.ndarray` [`int`]
-        Array indices of the pixels of ``mask`` with ``maskName`` set.
-    subregion : `numpy.ndarray` [`int`]
-        Subregion of each of those pixels, numbered from 0.
-    sampleRows, sampleCols : `numpy.ndarray` [`int`]
-        Array indices of the pixel of each subregion closest to its centroid.
-    """
-    # 1. Find the regions and their bounding boxes.
-    masked = (mask.array & mask.getPlaneBitMask(maskName)) != 0
-    # The default structuring element connects pixels along rows and columns.
-    labels, _ = scipy.ndimage.label(masked)
-    slices = scipy.ndimage.find_objects(labels)
-    rows, cols = np.nonzero(masked)
-    region = labels[rows, cols] - 1
-    del labels
-    starts = np.array([(s[0].start, s[1].start) for s in slices], dtype=int).reshape(-1, 2)
-    stops = np.array([(s[0].stop, s[1].stop) for s in slices], dtype=int).reshape(-1, 2)
-    y0, x0 = starts.T
-    height, width = (stops - starts).T
-
-    # 2. Tile each bounding box into nx by ny tiles of nearly equal size.
-    nx = -(-width//size)
-    ny = -(-height//size)
-    tileX = (cols - x0[region])*nx[region]//width[region]
-    tileY = (rows - y0[region])*ny[region]//height[region]
-
-    # 3. Number the subregions.
-    offsets = np.concatenate([[0], np.cumsum(nx*ny)[:-1]])
-    key = offsets[region] + tileY*nx[region] + tileX
-    _, subregion = np.unique(key, return_inverse=True)
-
-    # 4. Pick a pixel in each subregion at the minimum distance to its center.
-    count = np.bincount(subregion)
-    centerRow = np.bincount(subregion, rows)/count
-    centerCol = np.bincount(subregion, cols)/count
-    distance = (rows - centerRow[subregion])**2 + (cols - centerCol[subregion])**2
-    minDistance = np.full(len(count), np.inf)
-    np.minimum.at(minDistance, subregion, distance)
-    candidates = np.flatnonzero(distance == minDistance[subregion])
-    _, first = np.unique(subregion[candidates], return_index=True)
-    closestToCenter = candidates[first]
-    return rows, cols, subregion, rows[closestToCenter], cols[closestToCenter]

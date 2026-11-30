@@ -443,8 +443,9 @@ class GetTemplateTaskTestCase(lsst.utils.tests.TestCase):
                               physical_filter="a_test")
 
         check.assert_called_once()
-        template, psf = check.call_args.args
+        template, psf, footprints = check.call_args.args
         self.assertIs(template, result.template)
+        self.assertGreater(len(footprints), 0)
         self.assertIsInstance(psf, lsst.meas.algorithms.CoaddPsf)
         self.assertIsInstance(result.template.psf, lsst.afw.detection.GaussianPsf)
 
@@ -1615,14 +1616,31 @@ class PsfDiscontinuityTestCase(lsst.utils.tests.TestCase):
         self.assertFloatsAlmostEqual(ixy[:2], np.zeros(2), atol=1e-6)
         self.assertTrue(np.isnan(ixx[2]))
 
-    def _makeTemplate(self, detected):
-        """Make a blank template on ``self.wcs`` whose pixels in the
-        `lsst.geom.Box2I` boxes ``detected`` are DETECTED.
+    def _makeTemplate(self, sigma=2):
+        """Make a blank template on ``self.wcs`` with a Gaussian PSF.
         """
         template = lsst.afw.image.ExposureF(self.bbox, self.wcs)
-        for box in detected:
-            template[box].mask.array |= template.mask.getPlaneBitMask("DETECTED")
+        template.setPsf(lsst.afw.detection.GaussianPsf(21, 21, sigma))
         return template
+
+    @staticmethod
+    def _makeFootprint(box, peaks=None):
+        """Make a footprint covering the `lsst.geom.Box2I` ``box``, with peaks
+        at the ``(x, y)`` positions ``peaks``, or one peak at its center.
+        """
+        footprint = lsst.afw.detection.Footprint(lsst.afw.geom.SpanSet(box))
+        center = box.getCenter()
+        for x, y in peaks or [(center.x, center.y)]:
+            footprint.addPeak(x, y, 1.0)
+        return footprint
+
+    def _disk(self, box, x, y, radius):
+        """Return a boolean array over ``self.bbox`` of the pixels of the
+        `lsst.geom.Box2I` ``box`` within ``radius`` of ``(x, y)``.
+        """
+        yy, xx = np.mgrid[0:self.bbox.height, 0:self.bbox.width]
+        inBox = (xx >= box.minX) & (xx <= box.maxX) & (yy >= box.minY) & (yy <= box.maxY)
+        return inBox & (np.hypot(xx - x, yy - y) <= radius)
 
     def testDetectSources(self):
         """Detection replaces the DETECTED plane and clears EDGE, and leaves
@@ -1645,8 +1663,11 @@ class PsfDiscontinuityTestCase(lsst.utils.tests.TestCase):
         changed = mask.getPlaneBitMask(["DETECTED", "DETECTED_NEGATIVE", "EDGE"])
         before = template.clone()
 
-        self.task.detectSources(template)
+        footprints = self.task.detectSources(template)
 
+        self.assertEqual(len(footprints), 1)
+        peak = footprints[0].getPeaks()[0]
+        self.assertLess(np.hypot(peak.getFx() - source.x, peak.getFy() - source.y), 1.0)
         np.testing.assert_array_equal(template.image.array, before.image.array)
         np.testing.assert_array_equal(mask.array & ~changed, before.mask.array & ~changed)
         self.assertFalse(np.any(mask.array & mask.getPlaneBitMask("EDGE")))
@@ -1686,75 +1707,100 @@ class PsfDiscontinuityTestCase(lsst.utils.tests.TestCase):
         self.assertFalse(np.any(mask.array[:, 800:] & mask.getPlaneBitMask("DETECTED")))
         np.testing.assert_array_equal(template.variance.array, before.array)
 
+    def testDetectSourcesAllNoData(self):
+        """A template with no data anywhere has no detections, and any
+        existing DETECTED pixels are cleared.
+        """
+        template = lsst.afw.image.ExposureF(self.bbox, self.wcs)
+        template.setPsf(lsst.afw.detection.GaussianPsf(21, 21, 2.0))
+        template.mask.array[:] = template.mask.getPlaneBitMask(["NO_DATA", "DETECTED"])
+
+        footprints = self.task.detectSources(template)
+
+        self.assertEqual(footprints, [])
+        self.assertEqual(self.task.metadata["nTemplateDetections"], 0)
+        self.assertFalse(np.any(template.mask.array & template.mask.getPlaneBitMask("DETECTED")))
+
     def testSmoothPsfMasksNothing(self):
         """A template whose inputs all cover the detector has no sources
         masked.
         """
         full = lsst.geom.Box2D(self.bbox)
         psf = self._makeCoaddPsf([(2.0, full, 1.0), (3.0, full, 1.0)])
-        template = self._makeTemplate([self.bbox])
-        self.task.maskPsfDiscontinuities(template, psf)
+        template = self._makeTemplate()
+        size = lsst.geom.Extent2I(20, 20)
+        footprints = [self._makeFootprint(lsst.geom.Box2I(lsst.geom.Point2I(x, y), size))
+                      for x, y in itertools.product(range(50, 1000, 200), range(50, 1000, 200))]
+        self.task.maskPsfDiscontinuities(template, psf, footprints)
         self.assertFalse(np.any(template.mask.array & template.mask.getPlaneBitMask("REJECTED_TEMPLATE")))
-        self.assertFloatsAlmostEqual(self.task.metadata["WorstFootprintSpatialModelFit"], 0.0, atol=1e-6)
+        self.assertFloatsAlmostEqual(self.task.metadata["WorstPeakSpatialModelFit"], 0.0, atol=1e-6)
+        self.assertEqual(self.task.metadata["nCheckedPeaks"], 25)
 
     @lsst.utils.tests.methodParametersProduct(setIds=[True, False], cornerSigma=[2.4, 3.0])
-    def testPsfStepMasksSubregions(self, setIds=None, cornerSigma=None):
+    def testPsfStepMasksPeaks(self, setIds=None, cornerSigma=None):
         """An input that covers the corner x, y < 200 of the detector makes a
-        step of 10% or 27% in the PSF width. Only the DETECTED subregions
-        sampled in that corner are masked, each one completely. Inputs that
-        all have id 0 are each evaluated, so the step is still found.
+        step of 10% or 27% in the PSF width. Only the pixels near the peaks
+        in that corner are masked, and a footprint with peaks on both sides of
+        the step will have all pixels close to the bad peak masked.
         """
         full = lsst.geom.Box2D(self.bbox)
         corner = lsst.geom.Box2D(lsst.geom.Point2D(0, 0), lsst.geom.Point2D(200, 200))
         psf = self._makeCoaddPsf([(2.0, full, 1.0), (cornerSigma, corner, 1.0)], setIds=setIds)
         inCorner = lsst.geom.Box2I(lsst.geom.Point2I(50, 50), lsst.geom.Extent2I(50, 50))
         farAway = lsst.geom.Box2I(lsst.geom.Point2I(700, 700), lsst.geom.Extent2I(50, 50))
-        # A large region across the step at x = 200, split into 10 tiles of
-        # 30 pixels with a boundary at the step.
+        # A large footprint across the step at x = 200, with a peak on each
+        # side of it.
         large = lsst.geom.Box2I(lsst.geom.Point2I(110, 50), lsst.geom.Extent2I(300, 100))
-        # A small region across the step, sampled on the corner side of it.
-        smallAcross = lsst.geom.Box2I(lsst.geom.Point2I(186, 170), lsst.geom.Extent2I(20, 20))
-        # A small region next to the corner, outside it.
+        # A small footprint next to the corner, outside it.
         smallOutside = lsst.geom.Box2I(lsst.geom.Point2I(186, 300), lsst.geom.Extent2I(20, 20))
-        template = self._makeTemplate([inCorner, farAway, large, smallAcross, smallOutside])
-        self.task.maskPsfDiscontinuities(template, psf)
+        footprints = [self._makeFootprint(inCorner), self._makeFootprint(farAway),
+                      self._makeFootprint(large, peaks=[(191.0, 100.0), (204.0, 100.0)]),
+                      self._makeFootprint(smallOutside)]
+        template = self._makeTemplate()
+        self.task.maskPsfDiscontinuities(template, psf, footprints)
 
         rejected = (template.mask.array & template.mask.getPlaneBitMask("REJECTED_TEMPLATE")) != 0
-        largeInCorner = lsst.geom.Box2I(large.getMin(), lsst.geom.Point2I(199, large.maxY))
-        expected = np.zeros_like(rejected)
-        for box in (inCorner, largeInCorner, smallAcross):
-            expected[box.minY:box.maxY + 1, box.minX:box.maxX + 1] = True
+        # The template PSF sigma is 2.
+        radius = 2.0*gaussian_sigma_to_fwhm*self.task.config.psfDiscontinuityPeakRadius
+        center = inCorner.getCenter()
+        expected = (self._disk(inCorner, center.x, center.y, radius)
+                    | self._disk(large, 191.0, 100.0, radius))
         np.testing.assert_array_equal(rejected, expected)
-        self.assertGreater(self.task.metadata["WorstFootprintSpatialModelFit"],
+        # A pixel within the radius of the corner peak, but closer to the
+        # other peak.
+        self.assertTrue(rejected[100, 198])
+        self.assertGreater(self.task.metadata["WorstPeakSpatialModelFit"],
                            self.task.config.psfDiscontinuityMaxDeviation)
         self.assertEqual(self.task.metadata["nRejectedMaskedPixels"], expected.sum())
-        # 2x2 tiles of inCorner, 3x4 of large, and smallAcross.
-        self.assertEqual(self.task.metadata["nRejectedFootprints"], 17)
+        self.assertEqual(self.task.metadata["nCheckedPeaks"], 5)
+        self.assertEqual(self.task.metadata["nRejectedPeaks"], 2)
+        self.assertFalse(self.task.metadata["psfDiscontinuityCheckSkipped"])
 
-    def testSplitMaskedRegions(self):
-        """Regions of a mask plane are 4-connected, and are split into
-        subregions no larger than the given size, each sampled at one of its
-        own pixels.
+    @lsst.utils.tests.methodParameters(coverX=[500, 300, 200])
+    def testPsfStepWithPartialCoverage(self, coverX=None):
+        """When the inputs cover only part of the template, so that a step in
+        the PSF covers a large share of the blocks with a PSF, only the peaks
+        in the step are masked.
         """
-        mask = lsst.afw.image.Mask(lsst.geom.Box2I(lsst.geom.Point2I(0, 0), lsst.geom.Extent2I(100, 50)))
-        detected = mask.getPlaneBitMask("DETECTED")
-        # Two pixels that touch only at a corner.
-        mask.array[2, 2] = detected
-        mask.array[3, 3] = detected
-        # A 70x10 bar, split into 3 tiles.
-        mask.array[20:30, 10:80] = detected
-        rows, cols, subregion, sampleRows, sampleCols = lsst.ip.diffim.utils.splitMaskedRegions(
-            mask, 32, maskName="DETECTED")
+        covered = lsst.geom.Box2D(lsst.geom.Point2D(0, 0), lsst.geom.Point2D(coverX, 1000))
+        step = lsst.geom.Box2D(lsst.geom.Point2D(0, 0), lsst.geom.Point2D(150, 300))
+        psf = self._makeCoaddPsf([(2.0, covered, 1.0), (3.0, step, 1.0)])
+        positions = list(itertools.product(range(25, coverX, 50), range(25, 1000, 50)))
+        size = lsst.geom.Extent2I(7, 7)
+        footprints = [self._makeFootprint(lsst.geom.Box2I(lsst.geom.Point2I(x - 3, y - 3), size))
+                      for x, y in positions]
+        config = lsst.ip.diffim.GetTemplateTask.ConfigClass()
+        config.psfDiscontinuityGridStep = 100
+        task = lsst.ip.diffim.GetTemplateTask(config=config)
+        template = self._makeTemplate()
+        task.maskPsfDiscontinuities(template, psf, footprints)
 
-        self.assertEqual(len(rows), 2 + 700)
-        self.assertEqual(len(sampleRows), 2 + 3)
-        pixelSubregion = np.full(mask.array.shape, -1)
-        pixelSubregion[rows, cols] = subregion
-        np.testing.assert_array_equal(pixelSubregion[sampleRows, sampleCols], np.arange(len(sampleRows)))
-        for i in range(len(sampleRows)):
-            pieceRows, pieceCols = np.nonzero(pixelSubregion == i)
-            self.assertLessEqual(np.ptp(pieceRows) + 1, 32)
-            self.assertLessEqual(np.ptp(pieceCols) + 1, 32)
+        mask = template.mask
+        rejected = np.array([bool(mask.array[y, x] & mask.getPlaneBitMask("REJECTED_TEMPLATE"))
+                             for x, y in positions])
+        inStep = np.array([step.contains(lsst.geom.Point2D(x, y)) for x, y in positions])
+        self.assertFalse(task.metadata["psfDiscontinuityCheckSkipped"])
+        np.testing.assert_array_equal(rejected, inStep)
 
     def testFewBlocksSkips(self):
         """Nothing is masked when the PSF covers too little of the
@@ -1762,10 +1808,11 @@ class PsfDiscontinuityTestCase(lsst.utils.tests.TestCase):
         """
         corner = lsst.geom.Box2D(lsst.geom.Point2D(0, 0), lsst.geom.Point2D(200, 200))
         psf = self._makeCoaddPsf([(2.0, corner, 1.0), (4.0, corner, 1.0)])
-        template = self._makeTemplate([self.bbox])
+        template = self._makeTemplate()
         with self.assertLogs(self.task.log.name, level="INFO") as cm:
-            self.task.maskPsfDiscontinuities(template, psf)
+            self.task.maskPsfDiscontinuities(template, psf, [self._makeFootprint(self.bbox)])
         self.assertIn("Not masking template PSF discontinuities", "\n".join(cm.output))
+        self.assertTrue(self.task.metadata["psfDiscontinuityCheckSkipped"])
         # The plane is only added when the task masks pixels.
         template.mask.addMaskPlane("REJECTED_TEMPLATE")
         self.assertFalse(np.any(template.mask.array & template.mask.getPlaneBitMask("REJECTED_TEMPLATE")))
