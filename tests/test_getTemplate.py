@@ -1616,6 +1616,48 @@ class PsfDiscontinuityTestCase(lsst.utils.tests.TestCase):
         self.assertFloatsAlmostEqual(ixy[:2], np.zeros(2), atol=1e-6)
         self.assertTrue(np.isnan(ixx[2]))
 
+    def testSampleMomentsManyPoints(self):
+        """Moments at many points spread over the inputs are the weighted
+        means of the inputs covering each one.
+        """
+        full = lsst.geom.Box2D(self.bbox)
+        left = lsst.geom.Box2D(lsst.geom.Point2D(0, 0), lsst.geom.Point2D(500, 1000))
+        inner = self._makeCoaddPsf([(2.0, full, 1.0), (4.0, left, 3.0)])
+        outer = self._makeCoaddPsf([(inner, full, 1.0)])
+        rng = np.random.default_rng(3)
+        x = rng.uniform(0, 1500, 2000)
+        y = rng.uniform(0, 1000, 2000)
+        # Points within a pixel of an input edge may be assigned either way.
+        x = x[(np.abs(x - 500) > 1) & (np.abs(x - 1000) > 1)]
+        y = y[:len(x)]
+        ixx, iyy, ixy = self._sample(outer, list(zip(x, y)))
+        expected = np.where(x < 500, (4 + 3*16)/4, np.where(x < 1000, 4.0, np.nan))
+        self.assertFloatsAlmostEqual(ixx, expected, rtol=1e-6, ignoreNaNs=True)
+        np.testing.assert_array_equal(np.isnan(ixx), x > 1000)
+        self.assertFloatsAlmostEqual(iyy, ixx, rtol=1e-6, ignoreNaNs=True)
+        self.assertFloatsAlmostEqual(ixy, np.where(np.isnan(ixx), np.nan, 0.0), atol=1e-6, ignoreNaNs=True)
+
+    def testProjectPoints(self):
+        """Points transformed into a distorted component WCS are within a small
+        fraction of a pixel of their exact positions.
+        """
+        sipA = np.zeros((6, 6))
+        sipB = np.zeros((6, 6))
+        sipA[5, 0] = 1e-15
+        sipB[0, 3] = 1e-9
+        componentWcs = lsst.afw.geom.makeTanSipWcs(
+            lsst.geom.Point2D(300, 400), lsst.geom.SpherePoint(30, -20, lsst.geom.degrees),
+            lsst.afw.geom.makeCdMatrix(0.21*lsst.geom.arcseconds, 10*lsst.geom.degrees), sipA, sipB)
+        transform = lsst.afw.geom.makeWcsPairTransform(self.wcs, componentWcs)
+        rng = np.random.default_rng(5)
+        x = rng.uniform(0, 1000, 5000)
+        y = rng.uniform(0, 1000, 5000)
+        cx, cy = lsst.ip.diffim.utils._projectPoints(transform, x, y)
+
+        exact = transform.getMapping().applyForward(np.stack([x, y]))
+        self.assertLess(np.abs(cx - exact[0]).max(), 0.1)
+        self.assertLess(np.abs(cy - exact[1]).max(), 0.1)
+
     def _makeTemplate(self, sigma=2):
         """Make a blank template on ``self.wcs`` with a Gaussian PSF.
         """

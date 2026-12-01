@@ -715,10 +715,11 @@ def sampleCoaddPsfMoments(psf, ra, dec, targetWcs):
         Moments at each position, in ``targetWcs`` pixels; NaN where no
         component covers the position.
     """
-    return _sampleCoaddPsfMoments(psf, ra, dec, targetWcs, {})
+    x, y = targetWcs.skyToPixelArray(ra, dec)
+    return _sampleCoaddPsfMoments(psf, x, y, targetWcs, {})
 
 
-def _sampleCoaddPsfMoments(psf, ra, dec, targetWcs, shapeCache):
+def _sampleCoaddPsfMoments(psf, x, y, targetWcs, shapeCache):
     """Estimate the second moments of a CoaddPsf at a set of positions, as
     described in `sampleCoaddPsfMoments`.
 
@@ -726,8 +727,8 @@ def _sampleCoaddPsfMoments(psf, ra, dec, targetWcs, shapeCache):
     ----------
     psf : `lsst.meas.algorithms.CoaddPsf`
         PSF to sample.
-    ra, dec : `numpy.ndarray`
-        Positions to sample, in radians.
+    x, y : `numpy.ndarray`
+        Positions to sample, in ``targetWcs`` pixels.
     targetWcs : `lsst.afw.geom.SkyWcs`
         WCS of the image to transform the measured moments to.
     shapeCache : `dict` [`int`, `tuple` [`float`, `float`, `float`] or `None`]
@@ -742,17 +743,17 @@ def _sampleCoaddPsfMoments(psf, ra, dec, targetWcs, shapeCache):
         Moments at each position, in ``targetWcs`` pixels; NaN where no
         component covers the position.
     """
-    sums = np.zeros((3, len(ra)))
-    weights = np.zeros(len(ra))
+    sums = np.zeros((3, len(x)))
+    weights = np.zeros(len(x))
     for i in range(psf.getComponentCount()):
         componentWcs = psf.getWcs(i)
-        x, y = componentWcs.skyToPixelArray(ra, dec)
+        cx, cy = _projectPoints(afwGeom.makeWcsPairTransform(targetWcs, componentWcs), x, y)
         # The same test as CoaddPsf: inside the bounding box and, if there
         # is one, the valid polygon.
-        inside = geom.Box2D(psf.getBBox(i)).contains(x, y)
+        inside = geom.Box2D(psf.getBBox(i)).contains(cx, cy)
         polygon = psf.getValidPolygon(i)
         if polygon is not None:
-            inside &= polygon.contains(x, y)
+            inside &= polygon.contains(cx, cy)
         covered = np.flatnonzero(inside)
         if covered.size == 0:
             continue
@@ -760,7 +761,7 @@ def _sampleCoaddPsfMoments(psf, ra, dec, targetWcs, shapeCache):
         if isinstance(component, CoaddPsf):
             # Evaluate components that are themselves CoaddPsfs recursively.
             # Will return NaN if no component covers the location.
-            moments = np.stack(_sampleCoaddPsfMoments(component, ra[covered], dec[covered], targetWcs,
+            moments = np.stack(_sampleCoaddPsfMoments(component, x[covered], y[covered], targetWcs,
                                                       shapeCache))
             measured = np.isfinite(moments[0])
             covered = covered[measured]
@@ -768,7 +769,7 @@ def _sampleCoaddPsfMoments(psf, ra, dec, targetWcs, shapeCache):
         else:
             key = psf.getId(i)
             if key == 0 or key not in shapeCache:
-                position = geom.Point2D(np.median(x[covered]), np.median(y[covered]))
+                position = geom.Point2D(np.median(cx[inside]), np.median(cy[inside]))
                 try:
                     shape = component.computeShape(position)
                 except lsst.pex.exceptions.Exception:
@@ -791,6 +792,41 @@ def _sampleCoaddPsfMoments(psf, ra, dec, targetWcs, shapeCache):
     with np.errstate(invalid="ignore", divide="ignore"):
         ixx, iyy, ixy = np.where(weights > 0, sums/weights, np.nan)
     return ixx, iyy, ixy
+
+
+def _projectPoints(transform, x, y):
+    """Approximately transform points into the pixels of a PSF component.
+
+    Transforming every point exactly through the WCS of every component is
+    slow, so the transform is approximated by a cubic polynomial fit to exact
+    transforms of a 4x4 grid spanning the points. Over the area of a template
+    this is accurate to a small fraction of a pixel, which is enough to tell
+    which components cover each point.
+
+    Parameters
+    ----------
+    transform : `lsst.afw.geom.TransformPoint2ToPoint2`
+        Transform from the pixels of the points to the component pixels.
+    x, y : `numpy.ndarray`
+        Positions of the points.
+
+    Returns
+    -------
+    cx, cy : `numpy.ndarray`
+        Approximate positions of the points in the component pixels.
+    """
+    x0, x1, y0, y1 = x.min(), x.max(), y.min(), y.max()
+    xc, yc = (x0 + x1)/2, (y0 + y1)/2
+    sx, sy = max(x1 - x0, 1.0)/2, max(y1 - y0, 1.0)/2
+
+    def terms(u, v):
+        u, v = (u - xc)/sx, (v - yc)/sy
+        return np.stack([u**i*v**j for i in range(4) for j in range(4 - i)], axis=-1)
+
+    gx, gy = (g.ravel() for g in np.meshgrid(np.linspace(x0, x1, 4), np.linspace(y0, y1, 4)))
+    exact = transform.getMapping().applyForward(np.stack([gx, gy]))
+    coeffs, *_ = np.linalg.lstsq(terms(gx, gy), exact.T, rcond=None)
+    return tuple((terms(x, y) @ coeffs).T)
 
 
 def psfShapeDeviation(moments, reference):
