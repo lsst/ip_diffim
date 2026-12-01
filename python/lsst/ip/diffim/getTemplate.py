@@ -25,7 +25,6 @@ import functools
 import astropy.units
 from astropy.stats import gaussian_sigma_to_fwhm
 import numpy as np
-import scipy.spatial
 
 import lsst.afw.detection as afwDetection
 import lsst.afw.image as afwImage
@@ -1297,21 +1296,24 @@ class GetTemplateTask(pipeBase.PipelineTask):
             rejected[covered] = deviation > maxDeviation
 
         # Mask the pixels of each footprint that are within the radius of any
-        # of its rejected peaks.
+        # of its rejected peaks. Only the part of the footprint in a box
+        # around each peak is read, so that memory does not grow with the
+        # size of the footprint.
         mask = template.mask
         mask.addMaskPlane("REJECTED_TEMPLATE")
         rejectedBit = mask.getPlaneBitMask("REJECTED_TEMPLATE")
         fwhm = template.psf.computeShape(bbox.getCenter()).getDeterminantRadius()*gaussian_sigma_to_fwhm
         radius = self.config.psfDiscontinuityPeakRadius*fwhm
         nMasked = 0
-        for i in np.unique(owner[rejected]):
-            ys, xs = footprints[i].spans.indices()
-            own = np.flatnonzero((owner == i) & rejected)
-            tree = scipy.spatial.KDTree(np.stack([peakX[own], peakY[own]], axis=-1))
-            distance, _ = tree.query(np.stack([xs, ys], axis=-1))
-            hit = distance <= radius
-            mask.array[ys[hit] - bbox.minY, xs[hit] - bbox.minX] |= rejectedBit
-            nMasked += int(hit.sum())
+        for k in np.flatnonzero(rejected):
+            box = geom.Box2I(geom.Point2I(int(np.floor(peakX[k] - radius)), int(np.floor(peakY[k] - radius))),
+                             geom.Point2I(int(np.ceil(peakX[k] + radius)), int(np.ceil(peakY[k] + radius))))
+            ys, xs = footprints[owner[k]].spans.clippedTo(box).indices()
+            hit = np.hypot(xs - peakX[k], ys - peakY[k]) <= radius
+            ys, xs = ys[hit] - bbox.minY, xs[hit] - bbox.minX
+            # Count each pixel once where the disks of two peaks overlap.
+            nMasked += int(np.count_nonzero((mask.array[ys, xs] & rejectedBit) == 0))
+            mask.array[ys, xs] |= rejectedBit
 
         maxFound = float(deviation.max()) if deviation.size > 0 else 0.0
         self.metadata["WorstSurvivingSpatialModelFit"] = float(modelDeviation[inliers].max())
