@@ -25,7 +25,7 @@
 __all__ = ["evaluateMeanPsfFwhm", "getPsfFwhm", "getKernelCenterDisplacement",
            "computeDifferenceImageMetrics", "checkMask", "setSourceFootprints",
            "record_from_obs_info", "get_difference_image_provenance",
-           "checkTemplateIsSufficient"]
+           "checkTemplateIsSufficient", "sampleCoaddPsfMoments", "psfShapeDeviation"]
 
 import itertools
 import os
@@ -36,10 +36,13 @@ import astropy.units as u
 import numpy as np
 
 import lsst.afw.detection as afwDetection
+import lsst.afw.geom as afwGeom
 import lsst.afw.image as afwImage
 import lsst.afw.math as afwMath
 from lsst.daf.butler import Timespan
 import lsst.geom as geom
+from lsst.meas.algorithms import CoaddPsf
+import lsst.pex.exceptions
 from lsst.pex.exceptions import InvalidParameterError, RangeError
 import lsst.pipe.base
 from lsst.utils.logging import getLogger
@@ -685,3 +688,190 @@ def checkTemplateIsSufficient(templateExposure, logger, scienceExposure=None, re
                    100*requiredTemplateFraction))
         raise lsst.pipe.base.NoWorkFound(message + " " + exceptionMessage)
     return templateCoverageFraction
+
+
+def sampleCoaddPsfMoments(psf, ra, dec, targetWcs):
+    """Estimate the second moments of a CoaddPsf at a set of positions.
+
+    At each position, the moments are the weighted mean of the moments of
+    the components that contain it, using the CoaddPsf weights. Since
+    the components may themselves be CoaddPsfs, call the estimator recursively
+    until the full depth of the PSF has been probed. Finally, transform the
+    moments to ``targetWcs``. While this appears more complicated than
+    a simple shape computation, it is much faster.
+
+    Parameters
+    ----------
+    psf : `lsst.meas.algorithms.CoaddPsf`
+        PSF to sample.
+    ra, dec : `numpy.ndarray`
+        Positions to sample, in radians.
+    targetWcs : `lsst.afw.geom.SkyWcs`
+        WCS whose pixels the moments are expressed in.
+
+    Returns
+    -------
+    ixx, iyy, ixy : `numpy.ndarray`
+        Moments at each position, in ``targetWcs`` pixels; NaN where no
+        component covers the position.
+    """
+    x, y = targetWcs.skyToPixelArray(ra, dec)
+    return _sampleCoaddPsfMoments(psf, x, y, targetWcs, {})
+
+
+def _sampleCoaddPsfMoments(psf, x, y, targetWcs, shapeCache):
+    """Estimate the second moments of a CoaddPsf at a set of positions, as
+    described in `sampleCoaddPsfMoments`.
+
+    Parameters
+    ----------
+    psf : `lsst.meas.algorithms.CoaddPsf`
+        PSF to sample.
+    x, y : `numpy.ndarray`
+        Positions to sample, in ``targetWcs`` pixels.
+    targetWcs : `lsst.afw.geom.SkyWcs`
+        WCS of the image to transform the measured moments to.
+    shapeCache : `dict` [`int`, `tuple` [`float`, `float`, `float`] or `None`]
+        Moments of the components that are not CoaddPsfs, keyed on component
+        id, or `None` if a component cannot be evaluated. Shared by the
+        nested calls and updated in place. Components with id 0, the id of a
+        record that was never given one, are not cached.
+
+    Returns
+    -------
+    ixx, iyy, ixy : `numpy.ndarray`
+        Moments at each position, in ``targetWcs`` pixels; NaN where no
+        component covers the position.
+    """
+    sums = np.zeros((3, len(x)))
+    weights = np.zeros(len(x))
+    for i in range(psf.getComponentCount()):
+        componentWcs = psf.getWcs(i)
+        cx, cy = _projectPoints(afwGeom.makeWcsPairTransform(targetWcs, componentWcs), x, y)
+        # The same test as CoaddPsf: inside the bounding box and, if there
+        # is one, the valid polygon.
+        inside = geom.Box2D(psf.getBBox(i)).contains(cx, cy)
+        polygon = psf.getValidPolygon(i)
+        if polygon is not None:
+            inside &= polygon.contains(cx, cy)
+        covered = np.flatnonzero(inside)
+        if covered.size == 0:
+            continue
+        component = psf.getPsf(i)
+        if isinstance(component, CoaddPsf):
+            # Evaluate components that are themselves CoaddPsfs recursively.
+            # Will return NaN if no component covers the location.
+            moments = np.stack(_sampleCoaddPsfMoments(component, x[covered], y[covered], targetWcs,
+                                                      shapeCache))
+            measured = np.isfinite(moments[0])
+            covered = covered[measured]
+            moments = moments[:, measured]
+        else:
+            key = psf.getId(i)
+            if key == 0 or key not in shapeCache:
+                position = geom.Point2D(np.median(cx[inside]), np.median(cy[inside]))
+                try:
+                    shape = component.computeShape(position)
+                except lsst.pex.exceptions.Exception:
+                    value = None
+                else:
+                    toTarget = afwGeom.makeWcsPairTransform(componentWcs, targetWcs)
+                    shape.transformInPlace(afwGeom.linearizeTransform(toTarget, position).getLinear())
+                    value = (shape.getIxx(), shape.getIyy(), shape.getIxy())
+                if key != 0:
+                    shapeCache[key] = value
+            else:
+                value = shapeCache[key]
+            if value is None:
+                continue
+            moments = np.array(value)[:, np.newaxis]
+        weight = psf.getWeight(i)
+        sums[:, covered] += weight*moments
+        weights[covered] += weight
+
+    with np.errstate(invalid="ignore", divide="ignore"):
+        ixx, iyy, ixy = np.where(weights > 0, sums/weights, np.nan)
+    return ixx, iyy, ixy
+
+
+def _projectPoints(transform, x, y):
+    """Approximately transform points into the pixels of a PSF component.
+
+    Transforming every point exactly through the WCS of every component is
+    slow, so the transform is approximated by a cubic polynomial fit to exact
+    transforms of a 4x4 grid spanning the points. Over the area of a template
+    this is accurate to a small fraction of a pixel, which is enough to tell
+    which components cover each point.
+
+    Parameters
+    ----------
+    transform : `lsst.afw.geom.TransformPoint2ToPoint2`
+        Transform from the pixels of the points to the component pixels.
+    x, y : `numpy.ndarray`
+        Positions of the points.
+
+    Returns
+    -------
+    cx, cy : `numpy.ndarray`
+        Approximate positions of the points in the component pixels.
+    """
+    x0, x1, y0, y1 = x.min(), x.max(), y.min(), y.max()
+    xc, yc = (x0 + x1)/2, (y0 + y1)/2
+    sx, sy = max(x1 - x0, 1.0)/2, max(y1 - y0, 1.0)/2
+
+    def terms(u, v):
+        u, v = (u - xc)/sx, (v - yc)/sy
+        return np.stack([u**i*v**j for i in range(4) for j in range(4 - i)], axis=-1)
+
+    gx, gy = (g.ravel() for g in np.meshgrid(np.linspace(x0, x1, 4), np.linspace(y0, y1, 4)))
+    exact = transform.getMapping().applyForward(np.stack([gx, gy]))
+    coeffs, *_ = np.linalg.lstsq(terms(gx, gy), exact.T, rcond=None)
+    return tuple((terms(x, y) @ coeffs).T)
+
+
+def psfShapeDeviation(moments, reference):
+    """Return the largest fractional difference in PSF width, along any
+    direction, between each PSF and its reference PSF.
+
+    Parameters
+    ----------
+    moments : `numpy.ndarray`, (N, 3)
+        Second moments ixx, iyy, ixy of the PSFs.
+    reference : `numpy.ndarray`, (N, 3)
+        Second moments ixx, iyy, ixy of the reference PSF of each PSF.
+
+    Returns
+    -------
+    deviation : `numpy.ndarray`, (N,)
+        Largest value of ``|width/referenceWidth - 1|`` over all
+        directions, for each PSF.
+    """
+    def toMatrix(moments):
+        # Reformat the (N, [ixx, iyy, ixy]) input to N 2x2 matrices:
+        # (N, [[ixx,ixy], [ixy, iyy]])
+        return moments[:, [0, 2, 2, 1]].reshape(-1, 2, 2)
+
+    moments = toMatrix(moments)
+    # Write the reference moments as R = L L^T (Cholesky) and let W = L^-1.
+    # W is the change of pixel coordinates that turns the reference PSF into
+    # a circle of unit width: W R W^T = I. Applying the same change to a PSF
+    # gives W M W^T, its moments in units of the reference width. Its
+    # eigenvalues, ``ratios``, are the PSF's squared widths along its two
+    # principal axes in these units, (width/referenceWidth)**2. They are the
+    # smallest and largest values of u^T M u / u^T R u over all directions
+    # u, so the width differs most from the reference along one of them.
+    #
+    # Example: a round reference of width 2 and a PSF stretched along the
+    # diagonal:
+    #     R = [[4, 0],    M = [[5, 3],
+    #          [0, 4]]         [3, 5]]
+    # L = 2 I and W = I/2, so W R W^T = I and
+    #     W M W^T = [[1.25, 0.75],
+    #                [0.75, 1.25]]
+    # whose eigenvectors lie along the diagonals, with ratios = [0.5, 2].
+    # The PSF is sqrt(0.5) = 0.71 times the reference width along one
+    # diagonal and sqrt(2) = 1.41 times along the other, so the deviation is
+    # max(|0.71 - 1|, |1.41 - 1|) = 0.41.
+    whiten = np.linalg.inv(np.linalg.cholesky(toMatrix(reference)))
+    ratios = np.linalg.eigvalsh(whiten @ moments @ np.swapaxes(whiten, -1, -2))
+    return np.max(np.abs(np.sqrt(ratios) - 1), axis=-1)
