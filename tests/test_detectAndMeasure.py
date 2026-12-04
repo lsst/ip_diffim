@@ -385,6 +385,48 @@ class DetectAndMeasureTest(DetectAndMeasureTestBase, lsst.utils.tests.TestCase):
         _run_and_check_detections(positive=True)
         _run_and_check_detections(positive=False)
 
+    def test_forced_ap_corr(self):
+        """The difference image aperture correction should be applied to the
+        forced science and template fluxes, so that the PSF flux on the
+        difference image stays equal to the science minus template flux.
+        """
+        noiseLevel = 1.
+        psfSize = 2.4
+        kwargs = {"seed": 1, "psfSize": psfSize, "fluxLevel": 500}
+        science, sources = makeTestImage(noiseLevel=noiseLevel, noiseSeed=6, **kwargs)
+        matchedTemplate, _ = makeTestImage(noiseLevel=noiseLevel/4, noiseSeed=7, **kwargs)
+        transients, _ = makeTestImage(noiseLevel=noiseLevel, noiseSeed=8, seed=6, nSrc=10,
+                                      fluxLevel=1000, psfSize=psfSize)
+        science.maskedImage += transients.maskedImage
+        difference = science.clone()
+        difference.maskedImage -= matchedTemplate.maskedImage
+
+        correction = 0.9
+        apCorrMap = afwImage.ApCorrMap()
+        apCorrMap["base_PsfFlux_instFlux"] = afwMath.ChebyshevBoundedField(difference.getBBox(),
+                                                                           np.array([[correction]]))
+        apCorrMap["base_PsfFlux_instFluxErr"] = afwMath.ChebyshevBoundedField(difference.getBBox(),
+                                                                              np.zeros((1, 1)))
+        difference.info.setApCorrMap(apCorrMap)
+
+        results = {}
+        for doApCorr in (False, True):
+            detectionTask = self._setup_detection(doMerge=False, doSkySources=False, doApCorr=doApCorr)
+            results[doApCorr] = detectionTask.run(science.clone(), matchedTemplate.clone(),
+                                                  difference.clone(), sources).diaSources
+        uncorrected, corrected = results[False], results[True]
+        self.assertGreater(len(corrected), 0)
+        np.testing.assert_array_equal(corrected["id"], uncorrected["id"])
+        for column in ["base_PsfFlux", "ip_diffim_forced_PsfFlux", "ip_diffim_forced_template_PsfFlux"]:
+            for suffix in ["_instFlux", "_instFluxErr"]:
+                np.testing.assert_allclose(corrected[column + suffix],
+                                           correction*uncorrected[column + suffix],
+                                           rtol=1e-7, err_msg=column + suffix)
+        np.testing.assert_allclose(corrected["base_PsfFlux_instFlux"],
+                                   corrected["ip_diffim_forced_PsfFlux_instFlux"]
+                                   - corrected["ip_diffim_forced_template_PsfFlux_instFlux"],
+                                   rtol=1e-6)
+
     def test_detect_transients_with_background(self):
         """Run detection on a difference image containing transients and a background.
         """
