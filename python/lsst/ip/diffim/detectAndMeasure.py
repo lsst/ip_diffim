@@ -297,6 +297,11 @@ class DetectAndMeasureConfig(pipeBase.PipelineTaskConfig,
         target=ForcedMeasurementTask,
         doc="Task to force photometer science image at diaSource locations.",
     )
+    applyForcedApCorr = lsst.pex.config.ConfigurableField(
+        target=ApplyApCorrTask,
+        doc="Task to apply aperture corrections to the forced PSF fluxes on the "
+            "science and template images. Run if doApCorr is set.",
+    )
     growFootprint = pexConfig.Field(
         dtype=int,
         default=2,
@@ -595,6 +600,8 @@ class DetectAndMeasureTask(lsst.pipe.base.PipelineTask):
                 """Forced template PSF flux object was too close to the edge of the image """
                 """to use the full PSF model.""")
             self.makeSubtask("forcedMeasurement", refSchema=self.schema)
+            if self.config.doApCorr:
+                self.makeSubtask("applyForcedApCorr", schema=self.forcedMeasurement.schema)
 
         self.schema.addField("refMatchId", "L", "unique id of reference catalog match")
         self.schema.addField("srcMatchId", "L", "unique id of source match")
@@ -1055,9 +1062,12 @@ class DetectAndMeasureTask(lsst.pipe.base.PipelineTask):
         measurementResults.templateEpochs = self._summarizeTemplateEpochs(diaSources)
 
         if self.config.doForcedMeasurement:
-            self.measureForcedSources(diaSources, science, difference.getWcs())
+            # The matched template has the science PSF, so all three PSF fluxes
+            # use the same correction.
+            apCorrMap = difference.info.getApCorrMap()
+            self.measureForcedSources(diaSources, science, difference.getWcs(), apCorrMap=apCorrMap)
             self.measureForcedSources(diaSources, matchedTemplate, difference.getWcs(),
-                                      template=True)
+                                      template=True, apCorrMap=apCorrMap)
 
         # Clear the image plane for regions with NO_DATA.
         # These regions are most often caused by insufficient template coverage.
@@ -1424,7 +1434,7 @@ class DetectAndMeasureTask(lsst.pipe.base.PipelineTask):
                     apCorrMap=apCorrMap,
                 )
 
-    def measureForcedSources(self, diaSources, image, wcs, template=False):
+    def measureForcedSources(self, diaSources, image, wcs, template=False, apCorrMap=None):
         """Perform forced measurement of the diaSources on a direct image.
 
         Parameters
@@ -1437,11 +1447,17 @@ class DetectAndMeasureTask(lsst.pipe.base.PipelineTask):
             Coordinate system definition (wcs) for the exposure.
         template : `bool`
             Is the forced measurement being performed on the template?
+        apCorrMap : `lsst.afw.image.ApCorrMap`, optional
+            Aperture corrections to apply to the forced PSF fluxes if
+            ``config.doApCorr`` is set. A failed correction sets the forced
+            PSF flux flag. No correction is applied if `None`.
         """
         # Run forced psf photometry on the image at the diaSource locations.
         # Copy the measured flux and error into the diaSource.
         forcedSources = self.forcedMeasurement.generateMeasCat(image, diaSources, wcs)
         self.forcedMeasurement.run(forcedSources, image, diaSources, wcs)
+        if self.config.doApCorr and apCorrMap is not None:
+            self.applyForcedApCorr.run(catalog=forcedSources, apCorrMap=apCorrMap)
 
         if template:
             base_key = 'ip_diffim_forced_template_PsfFlux'
