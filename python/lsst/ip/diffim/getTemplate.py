@@ -828,6 +828,7 @@ class GetTemplateTask(pipeBase.PipelineTask):
         catalogs = []
         inputs = []
         plateScaleFactor = 1.0 if instrument == templateInstrument else None
+        self.metadata["mixedInstruments"] = instrument != templateInstrument
 
         for tract in coaddExposureHandles:
             maskedImages, catalog, totalBox, coaddInputs = self._makeExposureCatalog(
