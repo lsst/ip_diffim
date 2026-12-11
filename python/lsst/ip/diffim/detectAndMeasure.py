@@ -499,6 +499,7 @@ class DetectAndMeasureConfig(pipeBase.PipelineTaskConfig,
         self.maskStreaks.absMinimumKernelHeight = 2
 
         self.measurement.plugins.names |= ["ext_trailedSources_Naive",
+                                           "ext_trailedSources_Veres",
                                            "base_LocalPhotoCalib",
                                            "base_LocalWcs",
                                            "ext_shapeHSM_HsmSourceMoments",
@@ -508,6 +509,8 @@ class DetectAndMeasureConfig(pipeBase.PipelineTaskConfig,
         self.measurement.slots.psfShape = "ext_shapeHSM_HsmPsfMoments"
         self.measurement.slots.shape = "ext_shapeHSM_HsmSourceMoments"
         self.measurement.plugins["base_SdssCentroid"].maxDistToPeak = 5.0
+        self.measurement.plugins["ext_trailedSources_Naive"].skipFlags = ["sky_source"]
+        self.measurement.plugins["ext_trailedSources_Veres"].skipFlags = ["sky_source"]
         self.forcedMeasurement.plugins = ["base_TransformedCentroid", "base_PsfFlux"]
         self.forcedMeasurement.copyColumns = {
             "id": "objectId", "parent": "parentObjectId", "coord_ra": "coord_ra", "coord_dec": "coord_dec"}
@@ -551,6 +554,9 @@ class DetectAndMeasureTask(lsst.pipe.base.PipelineTask):
         if self.config.doDeblend:
             self.makeSubtask("deblend", schema=self.schema)
         self.makeSubtask("setPrimaryFlags", schema=self.schema, isSingleFrame=True)
+        # Create the sky source task for use by metrics, even if sky sources
+        # are not added to the diaSource catalog.
+        self.makeSubtask("skySources", schema=self.schema)
         self.makeSubtask("measurement", schema=self.schema,
                          algMetadata=self.algMetadata)
         if self.config.doApCorr:
@@ -605,9 +611,6 @@ class DetectAndMeasureTask(lsst.pipe.base.PipelineTask):
 
         self.schema.addField("refMatchId", "L", "unique id of reference catalog match")
         self.schema.addField("srcMatchId", "L", "unique id of source match")
-        # Create the sky source task for use by metrics,
-        # even if sky sources are not added to the diaSource catalog
-        self.makeSubtask("skySources", schema=self.schema)
         if self.config.doMaskStreaks:
             self.makeSubtask("maskStreaks")
             self.makeSubtask("streakDetection")
