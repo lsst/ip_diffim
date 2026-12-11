@@ -511,6 +511,9 @@ class DetectAndMeasureConfig(pipeBase.PipelineTaskConfig,
         self.measurement.plugins["base_SdssCentroid"].maxDistToPeak = 5.0
         self.measurement.plugins["ext_trailedSources_Naive"].skipFlags = ["sky_source"]
         self.measurement.plugins["ext_trailedSources_Veres"].skipFlags = ["sky_source"]
+        # The trail model is a line convolved with a Gaussian PSF, so its flux
+        # misses the PSF wings like a Gaussian flux does.
+        self.applyApCorr.proxies = {"ext_trailedSources_Veres": "base_GaussianFlux"}
         self.forcedMeasurement.plugins = ["base_TransformedCentroid", "base_PsfFlux"]
         self.forcedMeasurement.copyColumns = {
             "id": "objectId", "parent": "parentObjectId", "coord_ra": "coord_ra", "coord_dec": "coord_dec"}
