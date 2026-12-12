@@ -123,7 +123,7 @@ class DcrModelTestTask(lsst.utils.tests.TestCase):
             flux = (rng.rand(nSrc)*(fluxRange - 1.) + 1.)*sourceSigma*noiseLevel
             sigmas = [psfSize for src in range(nSrc)]
             coordList = list(zip(xLoc, yLoc, flux, sigmas))
-            model = plantSources(self.bbox, 10, 0, coordList, addPoissonNoise=False)
+            model = plantSources(self.bbox, 11, 0, coordList, addPoissonNoise=False)
             model.image.array += rng.rand(ySize, xSize)*noiseLevel
             imageSum += model.image.array
             model.mask.addMaskPlane("CLIPPED")
