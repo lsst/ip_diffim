@@ -1,7 +1,6 @@
 prefix=${pcfiledir}/../..
 includedir=${prefix}/include
 libdir=${prefix}/lib
-doxygen_tag=${prefix}/doc/ip_diffim.tag
 lsst_build_requires=boost_timer pybind11 python3
 
 Name: lsst_ip_diffim
