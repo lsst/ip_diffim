@@ -139,7 +139,7 @@ def generateAlardLuptonBasisList(config, targetFwhmPix=None, referenceFwhmPix=No
           If it's larger than ``config.alardMinSig * config.alardGaussBeta``, make it the
           second kernel. Else make it the smallest kernel, unless only 1 kernel is asked for.
         - If ``referenceFwhmPix < targetFwhmPix`` (deconvolution):
-          Compute the basis list with a significantly smaller ``config.alardMinSig``.
+          Compute the basis list with a significantly smaller ``config.alardMinSig`` [1]_.
 
     **Metadata fields**
 

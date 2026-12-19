@@ -5,8 +5,6 @@
  * @brief Declaration of classes to store the solution for convolution kernels
  *
  * @author Andrew Becker, University of Washington
- *
- * @ingroup ip_diffim
  */
 
 #ifndef LSST_IP_DIFFIM_KERNELSOLUTION_H

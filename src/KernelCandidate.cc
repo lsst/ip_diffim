@@ -5,8 +5,6 @@
  * @brief Implementation of KernelCandidate class
  *
  * @author Andrew Becker, University of Washington
- *
- * @ingroup ip_diffim
  */
 #include <stdexcept>
 

@@ -5,8 +5,6 @@
  * @brief Implementation of KernelSumVisitor
  *
  * @author Andrew Becker, University of Washington
- *
- * @ingroup ip_diffim
  */
 #include <limits>
 
@@ -29,7 +27,6 @@ namespace detail {
 
     /**
      * @class KernelSumVisitor
-     * @ingroup ip_diffim
      *
      * @brief A class to accumulate kernel sums across SpatialCells
      *

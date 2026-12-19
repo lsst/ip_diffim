@@ -5,8 +5,6 @@
  * @brief Implementation of KernelPca and KernelPcaVisitor
  *
  * @author Andrew Becker, University of Washington
- *
- * @ingroup ip_diffim
  */
 
 #include "lsst/afw/math.h"
@@ -29,7 +27,6 @@ namespace detail {
     /**
      * @class KernelPcaVisitor
      *
-     * @ingroup ip_diffim
      *
      * @brief A class to run a PCA on all candidate kernels (represented as
      * Images).
@@ -148,7 +145,6 @@ namespace detail {
     /**
      * @class KernelPca
      *
-     * @ingroup ip_diffim
      *
      * @brief Overrides the analyze method of base class afwImage::ImagePca
      *

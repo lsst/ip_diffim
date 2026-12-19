@@ -5,8 +5,6 @@
  * @brief Declaration of AssessSpatialKernelVisitor
  *
  * @author Andrew Becker, University of Washington
- *
- * @ingroup ip_diffim
  */
 
 #ifndef LSST_IP_DIFFIM_ASSESSSPATIALKERNELVISITOR_H

@@ -5,8 +5,6 @@
  * @brief Subroutines associated with generating, normalising, and regularising Basis functions
  *
  * @author Andrew Becker, University of Washington
- *
- * @ingroup ip_diffim
  */
 
 #ifndef LSST_IP_DIFFIM_BASISSLISTS_H
@@ -31,8 +29,6 @@ namespace diffim {
      *
      * @param width  Width of basis set (cols)
      * @param height Height of basis set (rows)
-     *
-     * @ingroup ip_diffim
      */
     lsst::afw::math::KernelList makeDeltaFunctionBasisList(
         int width,
@@ -44,7 +40,6 @@ namespace diffim {
      *
      * @param ps           PropertySet dictating which type of matrix to make
      *
-     * @ingroup ip_diffim
      *
      * @note Calls either makeForwardDifferenceMatrix or
      * makeCentralDifferenceMatrix based on the PropertySet config.
@@ -61,8 +56,6 @@ namespace diffim {
      * @param orders           Which derivatives to penalize (1,2,3)
      * @param borderPenalty    Amount of penalty (if any) to apply to border pixels; > 0
      * @param fitForBackground Fit for differential background?
-     *
-     * @ingroup ip_diffim
      */
     Eigen::MatrixXd makeForwardDifferenceMatrix(
         int width,
@@ -80,8 +73,6 @@ namespace diffim {
      * @param stencil          Which type of Laplacian approximation to use
      * @param borderPenalty    Amount of penalty (if any) to apply to border pixels; > 0
      * @param fitForBackground Fit for differential background?
-     *
-     * @ingroup ip_diffim
      */
     Eigen::MatrixXd makeCentralDifferenceMatrix(
         int width,
@@ -103,8 +94,6 @@ namespace diffim {
      * than std::numeric_limits<double>::epsilon(), the kernel is first divided
      * by the kernel sum, giving it a kSum of 1.0, and then the first
      * (normalized) component is subtracted from it, giving it a kSum of 0.0.
-     *
-     * @ingroup ip_diffim
      */
     lsst::afw::math::KernelList renormalizeKernelList(
         lsst::afw::math::KernelList const &kernelListIn
@@ -120,8 +109,6 @@ namespace diffim {
      * @param nGauss     number of gaussians
      * @param sigGauss   Widths of the Gaussian Kernels
      * @param degGauss   Local spatial variation of bases
-     *
-     * @ingroup ip_diffim
      */
     lsst::afw::math::KernelList makeAlardLuptonBasisList(
         int halfWidth,

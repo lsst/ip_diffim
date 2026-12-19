@@ -5,8 +5,6 @@
  * @brief Implementation of image subtraction functions declared in BasisLists.h
  *
  * @author Andrew Becker, University of Washington
- *
- * @ingroup ip_diffim
  */
 #include <cmath>
 #include <limits>
@@ -38,8 +36,6 @@ namespace diffim {
     * @return Vector of orthonormal delta function Kernels.
     *
     * @throw lsst::pex::exceptions::DomainError if nRows or nCols not positive
-    *
-    * @ingroup ip_diffim
     */
     lsst::afw::math::KernelList
     makeDeltaFunctionBasisList(
@@ -69,8 +65,6 @@ namespace diffim {
     * but this will make the normalization a bit more complicated
     *
     * @return Vector of Alard-Lupton Kernels.
-    *
-    * @ingroup ip_diffim
     */
     lsst::afw::math::KernelList
     makeAlardLuptonBasisList(
@@ -403,8 +397,6 @@ namespace diffim {
     * @brief Rescale an input set of kernels
     *
     * @return Vector of renormalized kernels
-    *
-    * @ingroup ip_diffim
     */
     lsst::afw::math::KernelList
     renormalizeKernelList(

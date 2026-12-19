@@ -28,8 +28,6 @@
  * @brief Implementation of image subtraction functions declared in ImageSubtract.h
  *
  * @author Andrew Becker, University of Washington
- *
- * @ingroup ip_diffim
  */
 #include <iostream>
 #include <numeric>
@@ -108,8 +106,6 @@ Eigen::MatrixXi maskToEigenMatrix(
  * @note Instantiated such that background can be a double or Function2D
  *
  * @return Difference image
- *
- * @ingroup diffim
  */
 template <typename PixelT, typename BackgroundT>
 afwImage::MaskedImage<PixelT> convolveAndSubtract(
@@ -159,8 +155,6 @@ afwImage::MaskedImage<PixelT> convolveAndSubtract(
  * @note Instantiated such that background can be a double or Function2D
  *
  * @return Difference image
- *
- * @ingroup diffim
  */
 template <typename PixelT, typename BackgroundT>
 afwImage::MaskedImage<PixelT> convolveAndSubtract(

@@ -28,8 +28,6 @@
  * @brief Image Subtraction helper functions
  *
  * @author Andrew Becker, University of Washington
- *
- * @ingroup ip_diffim
  */
 
 #ifndef LSST_IP_DIFFIM_IMAGESTATISTICS_H
@@ -52,8 +50,6 @@ namespace diffim {
      *
      * @note Find mean and unbiased variance of pixel residuals in units of
      * sqrt(variance)
-     *
-     * @ingroup ip_diffim
      */
     template <typename PixelT>
     class ImageStatistics {

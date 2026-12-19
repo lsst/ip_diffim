@@ -28,8 +28,6 @@
  * @brief Image Subtraction helper functions
  *
  * @author Andrew Becker, University of Washington
- *
- * @ingroup ip_diffim
  */
 
 #ifndef LSST_IP_DIFFIM_IMAGESUBTRACT_H
@@ -55,8 +53,6 @@ namespace diffim {
      * @param convolutionKernel  Kernel to apply to templateImage
      * @param background  Background scalar or function to subtract after convolution
      * @param invert  Invert the output difference image
-     *
-     * @ingroup ip_diffim
      */
     template <typename PixelT, typename BackgroundT>
     lsst::afw::image::MaskedImage<PixelT> convolveAndSubtract(
@@ -77,8 +73,6 @@ namespace diffim {
      * @param convolutionKernel  Kernel to apply to templateImage
      * @param background  Background scalar or function to subtract after convolution
      * @param invert  Invert the output difference image
-     *
-     * @ingroup ip_diffim
      */
     template <typename PixelT, typename BackgroundT>
     lsst::afw::image::MaskedImage<PixelT> convolveAndSubtract(
@@ -93,8 +87,6 @@ namespace diffim {
      * @brief Turns a 2-d Image into a 2-d Eigen Matrix
      *
      * @param img  Image whose pixel values are read into an Eigen::MatrixXd
-     *
-     * @ingroup ip_diffim
      */
     template <typename PixelT>
     Eigen::MatrixXd imageToEigenMatrix(

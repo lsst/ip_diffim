@@ -5,8 +5,6 @@
  * @brief Implementation of BuildSpatialKernelVisitor
  *
  * @author Andrew Becker, University of Washington
- *
- * @ingroup ip_diffim
  */
 
 #include <memory>
@@ -37,7 +35,6 @@ namespace diffim {
 namespace detail {
     /**
      * @class BuildSpatialKernelVisitor
-     * @ingroup ip_diffim
      *
      * @brief Creates a spatial kernel and background from a list of candidates
      *

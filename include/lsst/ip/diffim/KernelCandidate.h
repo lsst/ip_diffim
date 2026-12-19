@@ -5,8 +5,6 @@
  * @brief Class used by SpatialModelCell for spatial Kernel fitting
  *
  * @author Andrew Becker, University of Washington
- *
- * @ingroup ip_diffim
  */
 
 #ifndef LSST_IP_DIFFIM_KERNELCANDIDATE_H
@@ -32,8 +30,6 @@ namespace diffim {
      * @note KernelCandidate is a single Kernel derived around a source.  We'll assign
      * them to sets of SpatialCells; these sets will then be used to fit a
      * spatial model to the Kernel.
-     *
-     * @ingroup ip_diffim
      */
     template <typename _PixelT>
     class KernelCandidate : public afw::math::SpatialCellImageCandidate {
@@ -212,8 +208,6 @@ namespace diffim {
      * @param templateMaskedImage  Template subimage
      * @param scienceMaskedImage  Science image subimage
      * @param ps    PropertySet for creation of rating
-     *
-     * @ingroup ip_diffim
      */
     template <typename PixelT>
     std::shared_ptr<KernelCandidate<PixelT> >
@@ -237,8 +231,6 @@ namespace diffim {
      * @param templateMaskedImage  Template subimage
      * @param scienceMaskedImage  Science image subimage
      * @param ps      PropertySet for creation of rating
-     *
-     * @ingroup ip_diffim
      */
     template <typename PixelT>
     std::shared_ptr<KernelCandidate<PixelT> >

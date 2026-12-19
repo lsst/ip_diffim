@@ -5,8 +5,6 @@
  * @brief Implementation of AssessSpatialKernelVisitor
  *
  * @author Andrew Becker, University of Washington
- *
- * @ingroup ip_diffim
  */
 
 #include "lsst/afw/math.h"
@@ -32,7 +30,6 @@ namespace diffim {
 namespace detail {
     /**
      * @class AssessSpatialKernelVisitor
-     * @ingroup ip_diffim
      *
      * @brief Asseses the quality of a candidate given a spatial kernel and background model
      *

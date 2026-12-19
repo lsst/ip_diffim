@@ -5,8 +5,6 @@
  * @brief Declaration of KernelSumVisitor
  *
  * @author Andrew Becker, University of Washington
- *
- * @ingroup ip_diffim
  */
 
 #ifndef LSST_IP_DIFFIM_KERNELSUMVISITOR_H

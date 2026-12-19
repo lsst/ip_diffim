@@ -78,12 +78,12 @@ meas::base::FlagDefinitionList const & DipoleCentroidAlgorithm::getFlagDefinitio
     return dipoleCentroidFlagDefinitions;
 }
 
-    int const NEGCENTXPAR(0); // Parameter for the x-component of the negative lobe centroid
-    int const NEGCENTYPAR(1); // Parameter for the y-component of the negative lobe centroid
-    int const NEGFLUXPAR(2);  // Parameter for the flux of the negative lobe
-    int const POSCENTXPAR(3); // Parameter for the x-component of the positive lobe centroid
-    int const POSCENTYPAR(4); // Parameter for the y-component of the positive lobe centroid
-    int const POSFLUXPAR(5);  // Parameter for the flux of the positive lobe
+    int const NEGCENTXPAR = 0; // Parameter for the x-component of the negative lobe centroid
+    int const NEGCENTYPAR = 1; // Parameter for the y-component of the negative lobe centroid
+    int const NEGFLUXPAR = 2; // Parameter for the flux of the negative lobe
+    int const POSCENTXPAR = 3; // Parameter for the x-component of the positive lobe centroid
+    int const POSCENTYPAR = 4; // Parameter for the y-component of the positive lobe centroid
+    int const POSFLUXPAR = 5; // Parameter for the flux of the positive lobe
 
 
 /**

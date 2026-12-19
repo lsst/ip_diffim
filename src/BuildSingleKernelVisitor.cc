@@ -5,8 +5,6 @@
  * @brief Implementation of BuildSingleKernelVisitor
  *
  * @author Andrew Becker, University of Washington
- *
- * @ingroup ip_diffim
  */
 
 #include <memory>
@@ -37,7 +35,6 @@ namespace detail {
 
     /**
      * @class BuildSingleKernelVisitor
-     * @ingroup ip_diffim
      *
      * @brief Builds the convolution kernel for a given candidate
      *
