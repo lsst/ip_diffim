@@ -26,6 +26,7 @@ __all__ = ["DeblendDifferenceFootprintsConfig", "DeblendDifferenceFootprintsTask
 
 import dataclasses
 import functools
+import itertools
 
 from astropy.stats import gaussian_sigma_to_fwhm
 import numpy as np
@@ -133,6 +134,79 @@ def _segment_on_mask(mask, origin, scale, start, end):
     return bool(np.all(mask[np.rint(y).astype(int), np.rint(x).astype(int)]))
 
 
+def _measure_alignments(difference, peaks, sigma, window, min_coverage):
+    """Measure how elongated the difference image is around each peak, and in
+    which direction.
+
+    The second moments of the image are measured in a Gaussian window on each
+    peak, and those of a point source in the same window are subtracted, so
+    that masked pixels and the shape of the PSF do not look like a trail. The
+    alignment of a peak with a line at angle ``phi`` from the x axis is
+    ``plus*cos(2*phi) + cross*sin(2*phi)``. It is 1 for a peak on a long
+    trail along the line, 0 for a point source, and negative for the lobe of a
+    dipole whose other lobe is on the line.
+
+    Parameters
+    ----------
+    difference : `lsst.afw.image.ExposureF`
+        Difference image the peaks were detected on.
+    peaks : `lsst.afw.detection.PeakCatalog`
+        Peaks to measure.
+    sigma : `float`
+        Width of the PSF, in pixels.
+    window : `float`
+        Width (sigma) of the Gaussian window, in pixels.
+    min_coverage : `float`
+        Smallest fraction of the window that must be on the image and not
+        masked.
+
+    Returns
+    -------
+    alignments : `numpy.ndarray`
+        ``(n, 3)`` array of ``plus``, ``cross``, and their uncertainty for
+        each peak; `nan` if too much of the window is masked, or if there is
+        no positive flux in it.
+    """
+    radius = int(np.ceil(3*window))
+    # Difference between the second moments along and across a long trail.
+    scale = window**2 - (window*sigma)**2/(window**2 + sigma**2)
+    psf_shape = difference.psf.computeShape(difference.psf.getAveragePosition())
+    inverse = np.linalg.inv([[psf_shape.getIxx(), psf_shape.getIxy()],
+                             [psf_shape.getIxy(), psf_shape.getIyy()]])
+    bad = difference.mask.getPlaneBitMask("NO_DATA")
+    alignments = np.full((len(peaks), 3), np.nan)
+    for row, peak in enumerate(peaks):
+        center = lsst.geom.Point2I(peak.getIx(), peak.getIy())
+        bbox = lsst.geom.Box2I(center, center).dilatedBy(radius).clippedTo(difference.getBBox())
+        cutout = difference.maskedImage[bbox]
+        dy, dx = np.mgrid[bbox.getMinY() - center.y:bbox.getMaxY() - center.y + 1,
+                          bbox.getMinX() - center.x:bbox.getMaxX() - center.x + 1].astype(float)
+        good = (np.isfinite(cutout.image.array) & np.isfinite(cutout.variance.array)
+                & ((cutout.mask.array & bad) == 0))
+        image = np.where(good, cutout.image.array, 0.0)
+        variance = np.where(good, cutout.variance.array, 0.0)
+        r_sq = dx**2 + dy**2
+        weight = good*np.exp(-r_sq/(2*window**2))
+        if weight.sum() < min_coverage*2*np.pi*window**2:
+            continue
+        point = np.exp(-0.5*(inverse[0, 0]*dx**2 + 2*inverse[0, 1]*dx*dy + inverse[1, 1]*dy**2))
+        # Negative neighbors can cancel the flux in the window, so use at least
+        # the flux of a point source as bright as the core of the peak.
+        core = weight*(r_sq <= sigma**2)
+        if not np.any(core):
+            continue
+        core_flux = np.sum(core*image)/np.sum(core*point)*np.sum(weight*point)
+        flux = max(np.sum(weight*image), core_flux)
+        if flux <= 0:
+            continue
+        residual = image - point*flux/np.sum(weight*point)
+        plus = weight*(dx**2 - dy**2)
+        cross = weight*2*dx*dy
+        alignments[row] = np.array([np.sum(plus*residual), np.sum(cross*residual),
+                                    np.sqrt(np.sum(plus**2*variance))])/(flux*scale)
+    return alignments
+
+
 def _is_continuous(line, trail, candidate, connected):
     """Test whether a candidate cluster joins a trail without crossing a gap
     in its footprint.
@@ -196,16 +270,17 @@ def _split_at_gaps(rows, points, connected):
     return runs
 
 
-def _grow_trail(members, points, absorbed, positive, tolerance, connected):
+def _grow_trail(members, points, absorbed, positive, tolerance, connected, aligned):
     """Find the positive clusters that extend a trail while all its points
     stay collinear and joined by the footprint.
 
     A cluster is added when every point of the trail and the cluster lies
-    within ``tolerance`` of the line fit to them all, and the footprint has no
-    gaps between the cluster's points and its neighbors. Clusters are added one
-    at a time, best fit first, so that clusters on the line fix its direction
-    before a nearby peak off the line is tested; such a peak then no longer
-    fits and is left out of the trail.
+    within ``tolerance`` of the line fit to them all, the cluster is elongated
+    along that line, and the footprint has no gaps between the cluster's
+    points and its neighbors. Clusters are added one at a time, best fit first,
+    so that clusters on the line fix its direction before a nearby peak off the
+    line is tested; such a peak then no longer fits and is left out of the
+    trail.
 
     Parameters
     ----------
@@ -223,6 +298,9 @@ def _grow_trail(members, points, absorbed, positive, tolerance, connected):
     connected : callable
         Takes two positions and returns whether the segment between them lies
         on the footprint.
+    aligned : callable
+        Takes the index of a cluster and the direction of a line, and returns
+        whether the cluster is elongated along the line.
 
     Returns
     -------
@@ -243,7 +321,8 @@ def _grow_trail(members, points, absorbed, positive, tolerance, connected):
             xy = np.concatenate((trail, points[index]))
             line = fit_line(*xy.T)
             residual = np.max(line.distance(*xy.T))
-            if residual <= best_residual and _is_continuous(line, trail, points[index], connected):
+            if (residual <= best_residual and aligned(index, line.direction)
+                    and _is_continuous(line, trail, points[index], connected)):
                 best = index
                 best_residual = residual
         if best is None:
@@ -253,17 +332,19 @@ def _grow_trail(members, points, absorbed, positive, tolerance, connected):
 
 
 def _merge_trail_clusters(clusters, positions, negative, find_lines, connected, min_points, tolerance,
-                          compact_span, linking_radius):
+                          compact_span, linking_radius, alignments, min_alignment):
     """Merge clusters of positive peaks that lie along one line.
 
     Find lines among all the peaks of the positive clusters in the footprint,
     and merge the clusters on each line into a trail that also absorbs the
     other positive clusters on that line (see `_grow_trail`). A cluster whose
     peaks span less than ``compact_span`` counts as a single point at its mean
-    position, while every peak of a wider cluster is a point. A trail starts
-    from at least ``min_points`` points on one line, and is kept if it holds
-    more than one cluster. A trail never spans a gap in the footprint, but it
-    may cross other clusters in the same footprint.
+    position, while every peak of a wider cluster is a point. Only clusters
+    that are elongated along the line are merged, so that unrelated peaks that
+    happen to lie on one line stay separate. A trail starts from at least
+    ``min_points`` points on one line, or else from two clusters, and is kept
+    if it holds more than one cluster. A trail never spans a gap in the
+    footprint, but it may cross other clusters in the same footprint.
 
     Parameters
     ----------
@@ -282,7 +363,8 @@ def _merge_trail_clusters(clusters, positions, negative, find_lines, connected, 
         and returns whether the straight segment between them lies on the
         footprint.
     min_points : `int`
-        Minimum number of points on a line to start a trail.
+        Minimum number of points on a line found by ``find_lines`` to start a
+        trail.
     tolerance : `float`
         Maximum distance, in PSF FWHM, of any point from a trail's line.
     compact_span : `float`
@@ -291,6 +373,12 @@ def _merge_trail_clusters(clusters, positions, negative, find_lines, connected, 
     linking_radius : `float`
         Maximum distance, in PSF FWHM, between two peaks for them to be
         clustered together.
+    alignments : `numpy.ndarray`
+        ``(n_peaks, 3)`` array of the elongation of the image around each peak
+        and its uncertainty; see `_measure_alignments`.
+    min_alignment : `float`
+        Smallest alignment with a line that a cluster may have, within its
+        uncertainty, to be part of a trail.
 
     Returns
     -------
@@ -321,6 +409,19 @@ def _merge_trail_clusters(clusters, positions, negative, find_lines, connected, 
     points = [positions[cluster].mean(axis=0, keepdims=True) if small else positions[cluster]
               for cluster, small in zip(clusters, compact)]
 
+    def aligned(index, direction):
+        """Whether a cluster is elongated along a line, within the uncertainty
+        of its measured peaks; never true if none were measured.
+        """
+        measured = alignments[clusters[index]]
+        measured = measured[np.isfinite(measured[:, 0])]
+        if len(measured) == 0:
+            return False
+        plus, cross = measured[:, :2].mean(axis=0)
+        error = np.sqrt(np.sum(measured[:, 2]**2))/len(measured)
+        alignment = plus*(direction[0]**2 - direction[1]**2) + cross*2*direction[0]*direction[1]
+        return alignment + error >= min_alignment
+
     def join(members):
         """Merge the clusters of a trail into its first."""
         seed = members[0]
@@ -337,16 +438,36 @@ def _merge_trail_clusters(clusters, positions, negative, find_lines, connected, 
         xy = np.concatenate([points[index] for index in candidates])
         for line in find_lines(xy):
             for run in _split_at_gaps(line, xy, connected):
-                # Clusters with all of their points on this piece of the line.
-                # Lines may share points, and a trail grown from an earlier
-                # line may already hold some of this one.
+                if len(run) < min_points:
+                    continue
+                direction = fit_line(*xy[run].T).direction
+                # Aligned clusters with all of their points on this piece of
+                # the line. Lines may share points, and a trail grown from an
+                # earlier line may already hold some of this one.
                 members = [index for index in np.unique(owners[run])
                            if np.sum(owners[run] == index) == len(points[index])
-                           and not absorbed[index] and not trails[index]]
+                           and not absorbed[index] and not trails[index] and aligned(index, direction)]
                 if sum(len(points[index]) for index in members) >= min_points:
-                    members = _grow_trail(members, points, absorbed, positive, tolerance, connected)
+                    members = _grow_trail(members, points, absorbed, positive, tolerance, connected, aligned)
                     if len(members) > 1:
                         join(members)
+
+    # A short trail may have only two clusters. Any two points are on a line,
+    # so this relies on both clusters being aligned with it. Start from the
+    # closest pairs, which are the least likely to skip over a cluster.
+    def separation(pair):
+        """Smallest distance between the points of two clusters."""
+        return np.min(np.hypot(*(points[pair[0]][:, np.newaxis] - points[pair[1]]).T))
+
+    for first, second in sorted(itertools.combinations(candidates, 2), key=separation):
+        if any(absorbed[index] or trails[index] for index in (first, second)):
+            continue
+        xy = np.concatenate((points[first], points[second]))
+        line = fit_line(*xy.T)
+        if (np.max(line.distance(*xy.T)) <= tolerance
+                and aligned(first, line.direction) and aligned(second, line.direction)
+                and _is_continuous(line, points[first], points[second], connected)):
+            join(_grow_trail([first, second], points, absorbed, positive, tolerance, connected, aligned))
 
     # Peaks that joined no trail go back to the clusters they came from.
     for index, origin in origins.items():
@@ -631,6 +752,35 @@ class DeblendDifferenceFootprintsConfig(pexConfig.Config):
         doc="Clusters whose peaks span less than this distance (in PSF FWHM) "
             "will be treated as one point at their mean position."
     )
+    minAlignment = pexConfig.Field(
+        dtype=float,
+        default=0.35,
+        doc="Smallest alignment that a cluster of peaks may have with a line, "
+            "within its uncertainty, to be kept together with other clusters "
+            "as one trailed source. The alignment measures how elongated the "
+            "difference image is along the line at the position of each peak: "
+            "it is 1 on a long trail, 0 for a point source, and negative "
+            "between the lobes of a dipole."
+    )
+    alignmentWindow = pexConfig.RangeField(
+        dtype=float,
+        default=1.5,
+        min=0.0,
+        inclusiveMin=False,
+        doc="Width (sigma) of the Gaussian window that the alignment of each "
+            "peak is measured in, in units of the PSF sigma. A wider window is "
+            "less sensitive to noise, but includes more flux from neighbors."
+    )
+    minAlignmentCoverage = pexConfig.RangeField(
+        dtype=float,
+        default=0.6,
+        min=0.0,
+        max=1.0,
+        inclusiveMax=True,
+        doc="Smallest fraction of the alignment window that must be on the "
+            "image and not masked NO_DATA. Peaks with less are never part of "
+            "a trail with other clusters."
+    )
     findTrails = pexConfig.ConfigurableField(
         target=FindGlintTrailsTask,
         doc="Subtask to find lines of positive peaks within a footprint, "
@@ -660,11 +810,11 @@ class DeblendDifferenceFootprintsTask(pipeBase.Task):
     assigned to the cluster of highest Gaussian-weighted influence.  Footprints
     that are too large or have too many peaks are left un-deblended.
 
-    Clusters of positive peaks lying along one line are merged first, so that
-    a trailed source is not split into several diaSources: the trailed source
-    measurement handles them as long as their peaks share one footprint.  A
-    trailed source that crosses a dipole is kept apart from it, and its
-    footprint may then be in more than one piece.
+    Clusters of positive peaks that lie along one line, and are elongated along
+    it, are merged first, so that a trailed source is not split into several
+    diaSources: the trailed source measurement handles them as long as their
+    peaks share one footprint.  A trailed source that crosses a dipole is kept
+    apart from it, and its footprint may then be in more than one piece.
     """
 
     ConfigClass = DeblendDifferenceFootprintsConfig
@@ -743,11 +893,14 @@ class DeblendDifferenceFootprintsTask(pipeBase.Task):
             bbox = footprint.getBBox()
             connected = functools.partial(_segment_on_mask, _spans_to_bool(footprint.getSpans(), bbox),
                                           np.array([bbox.getMinX(), bbox.getMinY()]), fwhm)
+            alignments = _measure_alignments(difference, peaks, sigma, self.config.alignmentWindow*sigma,
+                                             self.config.minAlignmentCoverage)
             clusters, trails = _merge_trail_clusters(clusters, positions, negative, self._findLines,
                                                      connected, self.findTrails.config.min_points,
                                                      self.findTrails.config.threshold,
                                                      self.config.compactClusterSpan,
-                                                     self.config.clusterRadius)
+                                                     self.config.clusterRadius,
+                                                     alignments, self.config.minAlignment)
             result = _deblend_footprint(footprint, clusters, sigma, self.config.maxContamination, trails)
             if result is None:
                 continue

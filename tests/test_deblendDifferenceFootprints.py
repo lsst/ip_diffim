@@ -20,6 +20,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -29,10 +30,13 @@ import lsst.afw.image as afwImage
 import lsst.afw.table as afwTable
 import lsst.geom as geom
 import lsst.utils.tests
+from lsst.afw.math import FixedKernel
+from lsst.meas.algorithms import KernelPsf
 from lsst.ip.diffim.deblendDifferenceFootprints import (
     DeblendDifferenceFootprintsTask,
     _cluster_peak_indices,
     _deblend_footprint,
+    _measure_alignments,
     _merge_trail_clusters,
 )
 
@@ -70,6 +74,24 @@ def makeFootprint(peakSchema, peaks):
         peak.set(positiveKey, not isNegative)
         peak.set(significanceKey, significance)
     return footprint
+
+
+def drawPoint(image, x, y, peak, sigma=2.0):
+    """Add a point source to an image."""
+    columns, rows = image.getBBox().getX().arange(), image.getBBox().getY().arange()[:, np.newaxis]
+    image.array += peak*np.exp(-((columns - x)**2 + (rows - y)**2)/(2*sigma**2))
+
+
+def drawTrail(image, start, end, peak, sigma=2.0):
+    """Add a uniform trail between two ``(x, y)`` positions to an image."""
+    length = np.hypot(end[0] - start[0], end[1] - start[1])
+    # Points this close together add up to a smooth trail.
+    step = 0.25
+    n = int(np.ceil(length/step))
+    pointPeak = peak*(length/n)/(np.sqrt(2*np.pi)*sigma)
+    for fraction in (np.arange(n) + 0.5)/n:
+        drawPoint(image, start[0] + fraction*(end[0] - start[0]), start[1] + fraction*(end[1] - start[1]),
+                  pointPeak, sigma=sigma)
 
 
 def makeDiagonalFootprint(peakSchema, peaks, width=3):
@@ -496,8 +518,8 @@ class TrailTestCase(lsst.utils.tests.TestCase):
     def setUp(self):
         self.schema, self.peakSchema = makeSchemas()
 
-    def runTask(self, peaks, footprint=None, **configKwargs):
-        """Deblend one full-frame footprint carrying the given peaks.
+    def runTask(self, peaks, footprint=None, trails=(((-10, 32), (74, 32)),), **configKwargs):
+        """Deblend one 64x64 pixel footprint carrying the given peaks.
 
         Parameters
         ----------
@@ -506,10 +528,17 @@ class TrailTestCase(lsst.utils.tests.TestCase):
             ``(ix, iy, isNegative[, significance])``.
         footprint : `lsst.afw.detection.Footprint`, optional
             Footprint to deblend instead, carrying its own peaks.
+        trails : `list` of `tuple`, optional
+            The ``(x, y)`` positions of the two ends of each trail to draw on
+            the difference image. A point source is drawn at every other peak,
+            and at the positive peaks more than 2.5 pixels from all trails.
         """
-        bbox = geom.Box2I(geom.Point2I(0, 0), geom.Extent2I(64, 64))
-        self.difference = afwImage.ExposureF(bbox)
+        self.bbox = geom.Box2I(geom.Point2I(0, 0), geom.Extent2I(64, 64))
+        # The image extends past the footprint, so that the peaks near the edge
+        # of the footprint are not near the edge of the image.
+        self.difference = afwImage.ExposureF(self.bbox.dilatedBy(20))
         self.difference.setPsf(afwDetection.GaussianPsf(21, 21, 2.0))
+        self.difference.variance.array[:] = 1.0
         config = DeblendDifferenceFootprintsTask.ConfigClass()
         config.clusterRadius = 2.0
         for key, value in configKwargs.items():
@@ -519,16 +548,34 @@ class TrailTestCase(lsst.utils.tests.TestCase):
             footprintPeaks = [(peak[0], peak[1], len(peak) > 2 and peak[2],
                                peak[3] if len(peak) > 3 else 20.0) for peak in peaks]
             footprint = makeFootprint(self.peakSchema, footprintPeaks)
+        for start, end in trails:
+            drawTrail(self.difference.image, start, end, 20.0)
+        for peak in footprint.getPeaks():
+            position = np.array([peak.getIx(), peak.getIy()])
+            if peak["merge_peak_negative"] or all(self.distance(position, *trail) > 2.5 for trail in trails):
+                sign = -1 if peak["merge_peak_negative"] else 1
+                drawPoint(self.difference.image, *position, sign*peak["significance"])
         catalog.addNew().setFootprint(footprint)
         self.task = DeblendDifferenceFootprintsTask(config=config)
         return self.task.run(catalog, self.difference).diaSources
+
+    @staticmethod
+    def distance(position, start, end):
+        """Distance of a position from the segment between two others."""
+        start, end = np.array(start, dtype=float), np.array(end, dtype=float)
+        fraction = np.clip((position - start) @ (end - start)/np.sum((end - start)**2), 0, 1)
+        return np.hypot(*(position - start - fraction*(end - start)))
 
     def assertPeakCounts(self, diaSources, counts):
         self.assertEqual(sorted(len(record.getFootprint().getPeaks()) for record in diaSources), counts)
 
     def notDeblendedPixels(self):
         bit = self.difference.mask.getPlaneBitMask("NOT_DEBLENDED")
-        return (self.difference.mask.array & bit) != 0
+        return (self.difference.mask[self.bbox].array & bit) != 0
+
+    def aligned(self, n):
+        """Alignments of peaks that are all on a trail along the x axis."""
+        return np.tile([1.0, 0.0, 0.1], (n, 1))
 
     def test_isolated_peaks_on_a_line(self):
         """A line of isolated peaks stays one diaSource, left as detected."""
@@ -547,17 +594,55 @@ class TrailTestCase(lsst.utils.tests.TestCase):
 
     def test_vertical_line(self):
         """A vertical line of isolated peaks stays one diaSource."""
-        diaSources = self.runTask([(32, 14), (32, 26), (32, 38), (32, 50)])
+        diaSources = self.runTask([(32, 14), (32, 26), (32, 38), (32, 50)], trails=[((32, 5), (32, 60))])
 
         self.assertPeakCounts(diaSources, [4])
 
     def test_two_isolated_peaks_split(self):
-        """Two isolated peaks are too few to make a line, so they deblend."""
-        diaSources = self.runTask([(20, 32), (32, 32)])
+        """Two point sources are deblended, though any two peaks are on a line.
+        """
+        diaSources = self.runTask([(20, 32), (32, 32)], trails=[])
 
         self.assertPeakCounts(diaSources, [1, 1])
         self.assertTrue(all(record["is_deblended"] for record in diaSources))
         self.assertFalse(np.any(self.notDeblendedPixels()))
+        self.assertEqual(self.task.metadata["nTrailedDiaSources"], 0)
+
+    def test_two_peaks_on_a_trail(self):
+        """Two isolated peaks stay one diaSource if the image between and
+        around them is a trail.
+        """
+        diaSources = self.runTask([(26, 32), (38, 32)], trails=[((20, 32), (44, 32))])
+
+        self.assertPeakCounts(diaSources, [2])
+        self.assertFalse(diaSources[0]["is_deblended"])
+        self.assertEqual(self.task.metadata["nTrailedDiaSources"], 1)
+
+    def test_point_sources_on_a_line_split(self):
+        """Unrelated point sources that are all on one line are deblended."""
+        peaks = [(8, 32), (20, 32, False, 40.0), (32, 32, False, 10.0), (44, 32), (56, 32)]
+        diaSources = self.runTask(peaks, trails=[])
+
+        self.assertPeakCounts(diaSources, [1, 1, 1, 1, 1])
+        self.assertEqual(self.task.metadata["nTrailedDiaSources"], 0)
+
+    def test_point_source_past_the_end_of_a_trail(self):
+        """A point source on the line of a trail, but past its end, is
+        deblended from it.
+        """
+        diaSources = self.runTask([(8, 32), (20, 32), (32, 32), (52, 32)], trails=[((2, 32), (36, 32))])
+
+        self.assertPeakCounts(diaSources, [1, 3])
+        self.assertEqual(self.task.metadata["nTrailedDiaSources"], 1)
+
+    def test_parallel_trails_split(self):
+        """Peaks in a row, each on its own trail across that row, are
+        deblended.
+        """
+        trails = [((x, 18), (x, 46)) for x in (14, 32, 50)]
+        diaSources = self.runTask([(14, 32), (32, 32), (50, 32)], trails=trails)
+
+        self.assertPeakCounts(diaSources, [1, 1, 1])
         self.assertEqual(self.task.metadata["nTrailedDiaSources"], 0)
 
     def test_cluster_extends_along_its_line(self):
@@ -588,10 +673,10 @@ class TrailTestCase(lsst.utils.tests.TestCase):
         self.assertEqual(self.task.metadata["nTrailedDiaSources"], 1)
 
     def test_compact_cluster_and_one_peak_split(self):
-        """A cluster spanning less than 1.5 FWHM and one isolated peak are two
-        points, too few to make a line, so they deblend.
+        """A pair of point sources less than 1.5 FWHM apart and a third on
+        their line are deblended.
         """
-        diaSources = self.runTask([(10, 32), (16, 32), (30, 32)])
+        diaSources = self.runTask([(10, 32), (16, 32), (30, 32)], trails=[])
 
         self.assertPeakCounts(diaSources, [1, 2])
         self.assertEqual(self.task.metadata["nTrailedDiaSources"], 0)
@@ -626,7 +711,7 @@ class TrailTestCase(lsst.utils.tests.TestCase):
         line refit to the trail, though not of the pair's own axis.
         """
         # (40, 34) is 0.42 FWHM off the pair's axis, and fits best of the two.
-        diaSources = self.runTask([(16, 32), (24, 32), (40, 34), (56, 36)])
+        diaSources = self.runTask([(16, 32), (24, 32), (40, 34), (56, 36)], trails=[((6, 30.5), (66, 37))])
 
         self.assertPeakCounts(diaSources, [4])
 
@@ -648,22 +733,22 @@ class TrailTestCase(lsst.utils.tests.TestCase):
         """A cluster spread across a line joins it as a point only when its
         span is below ``compactClusterSpan``.
         """
-        # The cluster's peaks are 6 pixels (1.3 FWHM) apart, each 0.64 FWHM
+        # The cluster's peaks are 4 pixels (0.85 FWHM) apart, each 0.42 FWHM
         # off the line, but their mean is on it.
-        peaks = [(20, 32), (32, 29), (32, 35), (44, 32), (56, 32)]
+        peaks = [(20, 32), (32, 30), (32, 34), (44, 32), (56, 32)]
         self.assertPeakCounts(self.runTask(peaks), [5])
-        self.assertPeakCounts(self.runTask(peaks, compactClusterSpan=1.0), [2, 3])
+        self.assertPeakCounts(self.runTask(peaks, compactClusterSpan=0.5), [2, 3])
 
     def test_compact_cluster_absorbed_at_its_mean(self):
         """A trail grown from a wider cluster absorbs a compact cluster whose
         mean lies on its line, though its peaks do not.
         """
-        # The middle pair's peaks are 6 pixels (1.3 FWHM) apart and 0.64 FWHM
+        # The middle pair's peaks are 4 pixels (0.85 FWHM) apart and 0.42 FWHM
         # off the line; the first pair's are 8 pixels (1.7 FWHM) apart, so only
         # the first fixes a direction.
-        peaks = [(8, 32), (16, 32), (28, 29), (28, 35), (40, 32), (52, 32)]
+        peaks = [(8, 32), (16, 32), (28, 30), (28, 34), (40, 32), (52, 32)]
         self.assertPeakCounts(self.runTask(peaks), [6])
-        self.assertPeakCounts(self.runTask(peaks, compactClusterSpan=1.0), [2, 4])
+        self.assertPeakCounts(self.runTask(peaks, compactClusterSpan=0.5), [2, 4])
 
     def test_tolerance_in_fwhm(self):
         """A peak 1 pixel (0.21 FWHM) off the line joins the trail, and one 3
@@ -724,13 +809,15 @@ class TrailTestCase(lsst.utils.tests.TestCase):
         self.assertEqual(self.task.metadata["nTrailedDiaSources"], 2)
 
     def test_footprint_gap_stops_cluster_trail(self):
-        """A cluster does not extend its line across a gap in the footprint."""
+        """A trail does not extend across a gap in the footprint, and the two
+        peaks past the gap make a trail of their own.
+        """
         footprint = self.notchedFootprint((22, 26), [(10, 32), (18, 32), (30, 32), (42, 32)])
 
         diaSources = self.runTask([], footprint=footprint)
 
-        self.assertPeakCounts(diaSources, [1, 1, 2])
-        self.assertEqual(self.task.metadata["nTrailedDiaSources"], 0)
+        self.assertPeakCounts(diaSources, [2, 2])
+        self.assertEqual(self.task.metadata["nTrailedDiaSources"], 1)
 
     def test_trail_footprint_is_contiguous(self):
         """A neighbor beside a gap between a trail's crests does not cut the
@@ -752,6 +839,39 @@ class TrailTestCase(lsst.utils.tests.TestCase):
         trail = [record for record in diaSources if len(record.getFootprint().getPeaks()) == 4][0]
         self.assertEqual(len(trail.getFootprint().getSpans().split()), 1)
 
+    def test_alignment_config(self):
+        """The window and coverage options are used in the measurement."""
+        peaks = [(20, 32), (32, 32), (44, 32)]
+        with mock.patch("lsst.ip.diffim.deblendDifferenceFootprints._measure_alignments",
+                        wraps=_measure_alignments) as measure:
+            self.assertPeakCounts(self.runTask(peaks, alignmentWindow=2.0, minAlignmentCoverage=0.8), [3])
+
+        _, _, sigma, window, minCoverage = measure.call_args.args
+        self.assertFloatsAlmostEqual(window, 2.0*sigma, rtol=1e-10)
+        self.assertEqual(minCoverage, 0.8)
+
+    def test_alignment_uncertainty(self):
+        """Clusters join a trail if their alignment reaches the limit within
+        its uncertainty, and never if it could not be measured.
+        """
+        positions = np.array([(0, 0), (3, 0), (6, 0)], dtype=float)
+
+        def findLines(points):
+            return [[0, 1, 2]]
+
+        def connected(start, end):
+            return True
+
+        for last, expected in (((0.3, 0.0, 0.1), [3]), ((0.3, 0.0, 0.01), [1, 2]),
+                               ((-0.5, 0.0, 0.1), [1, 2]), ((np.nan, np.nan, np.nan), [1, 2])):
+            with self.subTest(last=last):
+                alignments = np.array([(1.0, 0.0, 0.1), (1.0, 0.0, 0.1), last])
+                clusters, _ = _merge_trail_clusters([[0], [1], [2]], positions, np.zeros(3, dtype=bool),
+                                                    findLines, connected, min_points=3, tolerance=0.35,
+                                                    compact_span=1.5, linking_radius=2.0,
+                                                    alignments=alignments, min_alignment=0.35)
+                self.assertEqual(sorted(len(cluster) for cluster in clusters), expected)
+
     def test_split_line_keeps_every_peak(self):
         """Every peak ends in exactly one cluster when the trail grown from a
         line also absorbs a peak just off that line.
@@ -769,7 +889,8 @@ class TrailTestCase(lsst.utils.tests.TestCase):
         clusters, trails = _merge_trail_clusters([[index] for index in range(8)], positions,
                                                  np.zeros(8, dtype=bool), findLines, connected,
                                                  min_points=3, tolerance=0.25, compact_span=1.5,
-                                                 linking_radius=2.0)
+                                                 linking_radius=2.0, alignments=self.aligned(len(positions)),
+                                                 min_alignment=0.35)
 
         self.assertEqual(sorted(peak for cluster in clusters for peak in cluster), list(range(8)))
         self.assertEqual(sum(trails), 1)
@@ -793,7 +914,8 @@ class TrailTestCase(lsst.utils.tests.TestCase):
         clusters, trails = _merge_trail_clusters([[0, 1, 2], [3], [4], [5]], positions,
                                                  np.zeros(6, dtype=bool), findLines, connected,
                                                  min_points=3, tolerance=0.25, compact_span=1.5,
-                                                 linking_radius=2.0)
+                                                 linking_radius=2.0, alignments=self.aligned(len(positions)),
+                                                 min_alignment=0.35)
 
         flags = {tuple(sorted(cluster)): trail for cluster, trail in zip(clusters, trails)}
         self.assertEqual(flags, {(0, 1, 2, 3, 4): True, (5,): False})
@@ -814,7 +936,8 @@ class TrailTestCase(lsst.utils.tests.TestCase):
     def test_two_trails_in_one_footprint(self):
         """Two separate lines of peaks become two trailed sources."""
         diaSources = self.runTask([(8, 12), (20, 12), (32, 12), (44, 12),
-                                   (8, 52), (20, 52), (32, 52), (44, 52)])
+                                   (8, 52), (20, 52), (32, 52), (44, 52)],
+                                  trails=[((0, y), (52, y)) for y in (12, 52)])
 
         self.assertPeakCounts(diaSources, [4, 4])
         self.assertFalse(np.any(self.notDeblendedPixels()))
@@ -881,7 +1004,7 @@ class TrailTestCase(lsst.utils.tests.TestCase):
         its cluster.
         """
         peaks = [(30, 29, False, 50.0), (30, 35, True, 50.0), (23, 39), (37, 39), (30, 43)]
-        diaSources = self.runTask(peaks)
+        diaSources = self.runTask(peaks, trails=[])
 
         self.assertPeakCounts(diaSources, [5])
         self.assertEqual(self.task.metadata["nTrailedDiaSources"], 0)
@@ -903,12 +1026,117 @@ class TrailTestCase(lsst.utils.tests.TestCase):
         the original footprint, most significant first.
         """
         diaSources = self.runTask([(22, 20, False, 100.0), (40, 50, False, 80.0), (34, 20, False, 50.0),
-                                   (10, 20, False, 20.0)])
+                                   (10, 20, False, 20.0)], trails=[((0, 20), (44, 20))])
 
         self.assertPeakCounts(diaSources, [1, 3])
         trail = max(diaSources, key=lambda record: len(record.getFootprint().getPeaks()))
         self.assertEqual([peak["significance"] for peak in trail.getFootprint().getPeaks()],
                          [100.0, 50.0, 20.0])
+
+
+class MeasureAlignmentsTestCase(lsst.utils.tests.TestCase):
+    """Tests of measuring how elongated the image is around a peak."""
+
+    def setUp(self):
+        _, self.peakSchema = makeSchemas()
+        self.sigma = 2.0
+        # An origin that is not zero, to check that positions account for it.
+        self.x, self.y = 132, 232
+        self.exposure = afwImage.ExposureF(geom.Box2I(geom.Point2I(100, 200), geom.Extent2I(64, 64)))
+        self.exposure.setPsf(afwDetection.GaussianPsf(21, 21, self.sigma))
+        self.exposure.variance.array[:] = 1.0
+
+    def measure(self, angle=0.0, exposure=None, minCoverage=0.6):
+        """Alignment of the peak at the center of the image with a line at an
+        angle from the x axis, and the uncertainty of the alignment.
+        """
+        exposure = self.exposure if exposure is None else exposure
+        footprint = afwDetection.Footprint(afwGeom.SpanSet(exposure.getBBox()), self.peakSchema)
+        footprint.addPeak(self.x, self.y, 1.0)
+        plus, cross, error = _measure_alignments(exposure, footprint.getPeaks(), self.sigma, 1.5*self.sigma,
+                                                 minCoverage)[0]
+        return plus*np.cos(2*angle) + cross*np.sin(2*angle), error
+
+    def test_trail(self):
+        """A long trail has an alignment of 1 along it, and -1 across it."""
+        for angle in np.radians([0, 30, 90, 135]):
+            with self.subTest(angle=angle):
+                self.exposure.image.array[:] = 0
+                dx, dy = 28*np.cos(angle), 28*np.sin(angle)
+                drawTrail(self.exposure.image, (self.x - dx, self.y - dy), (self.x + dx, self.y + dy), 20.0)
+
+                self.assertFloatsAlmostEqual(self.measure(angle)[0], 1.0, atol=0.03)
+                self.assertFloatsAlmostEqual(self.measure(angle + np.pi/2)[0], -1.0, atol=0.03)
+                self.assertFloatsAlmostEqual(self.measure(angle + np.pi/4)[0], 0.0, atol=0.03)
+
+    def test_point_source(self):
+        """A point source is not aligned with anything, even with an elongated
+        PSF or a masked region beside it.
+        """
+        def check(message):
+            with self.subTest(message):
+                self.assertFloatsAlmostEqual(self.measure(0.0)[0], 0.0, atol=0.03)
+                self.assertFloatsAlmostEqual(self.measure(np.pi/4)[0], 0.0, atol=0.03)
+
+        drawPoint(self.exposure.image, self.x, self.y, 20.0)
+        check("round PSF")
+
+        # The masked pixels hold values that must not be used.
+        masked = self.exposure.clone()
+        region = geom.Box2I(geom.Point2I(self.x + 3, 200), masked.getBBox().getMax())
+        masked.mask[region] |= masked.mask.getPlaneBitMask("NO_DATA")
+        masked.image[region] = 1e4
+        self.exposure = masked
+        check("masked")
+
+        kernel = afwImage.ImageD(geom.Box2I(geom.Point2I(-15, -15), geom.Point2I(15, 15)))
+        columns, rows = np.meshgrid(np.arange(-15, 16), np.arange(-15, 16))
+        inverse = np.linalg.inv([[5.0, 0.5], [0.5, 3.5]])
+        kernel.array[:] = np.exp(-0.5*(inverse[0, 0]*columns**2 + 2*inverse[0, 1]*columns*rows
+                                       + inverse[1, 1]*rows**2))
+        self.exposure = afwImage.ExposureF(self.exposure.getBBox())
+        self.exposure.variance.array[:] = 1.0
+        self.exposure.setPsf(KernelPsf(FixedKernel(kernel)))
+        center = geom.Box2I(geom.Point2I(self.x - 15, self.y - 15), kernel.getDimensions())
+        self.exposure.image[center].array[:] = 20*kernel.array
+        check("elongated PSF")
+
+    def test_dipole(self):
+        """The positive lobe of a dipole is anti-aligned with the other."""
+        drawPoint(self.exposure.image, self.x, self.y, 20.0)
+        drawPoint(self.exposure.image, self.x + 6, self.y, -20.0)
+
+        self.assertLess(self.measure(0.0)[0], -0.2)
+
+    def test_uncertainty(self):
+        """The uncertainty is the scatter of the alignment with noise."""
+        rng = np.random.default_rng(5)
+        drawTrail(self.exposure.image, (self.x - 28, self.y), (self.x + 28, self.y), 5.0)
+        model = self.exposure.image.array.copy()
+        measured = []
+        for _ in range(300):
+            self.exposure.image.array[:] = model + rng.normal(size=model.shape)
+            measured.append(self.measure(0.0))
+        alignments, errors = np.array(measured).T
+
+        self.assertFloatsAlmostEqual(np.mean(errors), np.std(alignments), rtol=0.2)
+
+    def test_not_measured(self):
+        """A peak with no positive flux, or with too much of its window masked
+        or off the image, has no alignment.
+        """
+        self.assertTrue(np.isnan(self.measure()[0]))
+
+        drawPoint(self.exposure.image, self.x, self.y, 20.0)
+        self.assertTrue(np.isfinite(self.measure()[0]))
+        corner = self.exposure[geom.Box2I(geom.Point2I(self.x, self.y), self.exposure.getBBox().getMax())]
+        self.assertTrue(np.isnan(self.measure(exposure=corner)[0]))
+
+        region = geom.Box2I(geom.Point2I(self.x, 200), self.exposure.getBBox().getMax())
+        self.exposure.mask[region] |= self.exposure.mask.getPlaneBitMask("NO_DATA")
+        self.assertTrue(np.isnan(self.measure()[0]))
+        # Just under half of the window is left.
+        self.assertTrue(np.isfinite(self.measure(minCoverage=0.4)[0]))
 
 
 class MemoryTester(lsst.utils.tests.MemoryTestCase):
