@@ -1032,7 +1032,8 @@ class DetectAndMeasureTask(lsst.pipe.base.PipelineTask):
             self._reorderPeaksBySignificance(initialDiaSources)
 
             if self.config.doDeblend:
-                initialDiaSources = self.deblend.run(initialDiaSources, difference).diaSources
+                initialDiaSources = self.deblend.run(initialDiaSources, difference,
+                                                     matchedTemplate).diaSources
         else:
             initialDiaSources = sources
 

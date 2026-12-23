@@ -342,7 +342,7 @@ class RunTestCase(lsst.utils.tests.TestCase):
         task = self.makeTask()
         difference = self.makeExposure()
 
-        result = task.run(catalog, difference)
+        result = task.run(catalog, difference, self.makeExposure())
 
         self.assertEqual(len(result.diaSources), 2)
         self.assertTrue(all(record["is_deblended"] for record in result.diaSources))
@@ -359,7 +359,7 @@ class RunTestCase(lsst.utils.tests.TestCase):
         catalog = self.makeCatalog([footprint])
         task = self.makeTask()
 
-        result = task.run(catalog, self.makeExposure())
+        result = task.run(catalog, self.makeExposure(), self.makeExposure())
 
         self.assertEqual(len(result.diaSources), 1)
         self.assertFalse(result.diaSources[0]["is_deblended"])
@@ -371,7 +371,7 @@ class RunTestCase(lsst.utils.tests.TestCase):
         catalog = self.makeCatalog([footprint])
         task = self.makeTask()
 
-        result = task.run(catalog, self.makeExposure())
+        result = task.run(catalog, self.makeExposure(), self.makeExposure())
 
         self.assertEqual(len(result.diaSources), 2)
         byNegative = sorted(record["is_negative"] for record in result.diaSources)
@@ -386,7 +386,7 @@ class RunTestCase(lsst.utils.tests.TestCase):
         catalog[0]["merge_footprint_positive"] = True
         catalog[0]["merge_footprint_negative"] = True
 
-        result = self.makeTask().run(catalog, self.makeExposure())
+        result = self.makeTask().run(catalog, self.makeExposure(), self.makeExposure())
 
         self.assertEqual(len(result.diaSources), 2)
         for record in result.diaSources:
@@ -403,7 +403,7 @@ class RunTestCase(lsst.utils.tests.TestCase):
         task = self.makeTask(maxPeaks=2)
         difference = self.makeExposure()
 
-        result = task.run(catalog, difference)
+        result = task.run(catalog, difference, self.makeExposure())
 
         self.assertEqual(len(result.diaSources), 1)
         self.assertFalse(result.diaSources[0]["is_deblended"])
@@ -423,7 +423,7 @@ class RunTestCase(lsst.utils.tests.TestCase):
         task = self.makeTask(maxFootprintArea=100)  # footprint area is 64**2
         difference = self.makeExposure()
 
-        result = task.run(catalog, difference)
+        result = task.run(catalog, difference, self.makeExposure())
 
         self.assertEqual(len(result.diaSources), 1)
         self.assertFalse(result.diaSources[0]["is_deblended"])
@@ -455,7 +455,7 @@ class FootprintAreaTestCase(lsst.utils.tests.TestCase):
         for key, value in configKwargs.items():
             setattr(config, key, value)
         task = DeblendDifferenceFootprintsTask(config=config)
-        return task, task.run(catalog, self.makeExposure()).diaSources
+        return task, task.run(catalog, self.makeExposure(), self.makeExposure()).diaSources
 
     def test_diagonal_footprint_is_deblended(self):
         """A narrow but long diagonal footprint should be deblended."""
@@ -507,7 +507,7 @@ class TrailTestCase(lsst.utils.tests.TestCase):
     def setUp(self):
         self.schema, self.peakSchema = makeSchemas()
 
-    def runTask(self, peaks, footprint=None, trails=(((-10, 32), (74, 32)),), **configKwargs):
+    def runTask(self, peaks, footprint=None, trails=(((-10, 32), (74, 32)),), static=(), **configKwargs):
         """Deblend one 64x64 pixel footprint carrying the given peaks.
 
         Parameters
@@ -521,6 +521,9 @@ class TrailTestCase(lsst.utils.tests.TestCase):
             The ``(x, y)`` positions of the two ends of each trail to draw on
             the difference image. A point source is drawn at every other peak,
             and at the positive peaks more than 2.5 pixels from all trails.
+        static : `list` of `tuple`, optional
+            The ``(x, y)`` positions of the two ends, and the brightness, of
+            each line of flux to draw on the template.
         """
         self.bbox = geom.Box2I(geom.Point2I(0, 0), geom.Extent2I(64, 64))
         # The image extends past the footprint, so that the peaks near the edge
@@ -546,7 +549,10 @@ class TrailTestCase(lsst.utils.tests.TestCase):
                 drawPoint(self.difference.image, *position, sign*peak["significance"])
         catalog.addNew().setFootprint(footprint)
         self.task = DeblendDifferenceFootprintsTask(config=config)
-        return self.task.run(catalog, self.difference).diaSources
+        template = afwImage.ExposureF(self.difference.getBBox())
+        for start, end, brightness in static:
+            drawTrail(template.image, start, end, brightness)
+        return self.task.run(catalog, self.difference, template).diaSources
 
     @staticmethod
     def distance(position, start, end):
@@ -842,6 +848,48 @@ class TrailTestCase(lsst.utils.tests.TestCase):
         dipole = [record for record in diaSources if record["merge_footprint_negative"]]
         self.assertEqual(len(dipole), 1)
         self.assertTrue(dipole[0]["merge_footprint_positive"])
+
+    def test_residual_of_a_galaxy(self):
+        """A line of peaks on bright template flux is one source with the
+        negative peaks beside it.
+        """
+        peaks = [(20, 32), (32, 32), (44, 32), (26, 22, True), (38, 22, True)]
+        galaxy = ((15, 27), (49, 27))
+        for brightness, counts, nTrails in ((200.0, [5], 0), (0.0, [1, 1, 3], 1)):
+            with self.subTest(brightness=brightness):
+                diaSources = self.runTask(peaks, trails=[((15, 32), (49, 32))],
+                                          static=[(*galaxy, brightness)])
+
+                self.assertPeakCounts(diaSources, counts)
+                self.assertEqual(self.task.metadata["nTrailedDiaSources"], nTrails)
+                self.assertEqual(self.task.metadata["nResidualDiaSources"], 1 - nTrails)
+
+    def test_dipole_with_two_positive_peaks(self):
+        """A dipole stays one source when its positive lobe is long enough to
+        have two peaks.
+        """
+        diaSources = self.runTask([(29, 32), (35, 32), (32, 25, True)], trails=[((26, 32), (38, 32))],
+                                  static=[((32, 29), (32, 30), 1000.0)])
+
+        self.assertPeakCounts(diaSources, [3])
+        self.assertEqual(self.task.metadata["nResidualDiaSources"], 1)
+
+    def test_transient_away_from_a_residual(self):
+        """A source past the end of a residual is deblended from it."""
+        diaSources = self.runTask([(14, 32), (26, 32), (50, 32)], trails=[((9, 32), (31, 32))],
+                                  static=[((9, 32), (31, 32), 200.0)])
+
+        self.assertPeakCounts(diaSources, [1, 2])
+        self.assertEqual(self.task.metadata["nResidualDiaSources"], 1)
+
+    def test_trail_crossing_a_galaxy(self):
+        """A trail stays a trail where it crosses a much brighter galaxy."""
+        diaSources = self.runTask([(14, 32), (26, 32), (38, 32), (50, 32), (38, 45, True)],
+                                  static=[((38, 28), (38, 36), 2000.0)])
+
+        self.assertPeakCounts(diaSources, [1, 4])
+        self.assertEqual(self.task.metadata["nTrailedDiaSources"], 1)
+        self.assertEqual(self.task.metadata["nResidualDiaSources"], 0)
 
     def test_trail_peaks_keep_their_order(self):
         """The peaks of a trail deblended from a neighbor stay in the order of

@@ -443,7 +443,7 @@ def _deblend_footprint(footprint, trails, sigma, linking_radius, max_contaminati
     footprint : `lsst.afw.detection.Footprint`
         The multi-peak footprint to deblend.
     trails : `list` [`_Trail`]
-        Trails in the footprint.
+        Trails, and residuals that look like them, in the footprint.
     sigma : `float`
         Width (in pixels) of the 2D Gaussian used to weight each peak's
         influence on the footprint pixels.
@@ -618,6 +618,22 @@ class DeblendDifferenceFootprintsConfig(pexConfig.Config):
             "count less when testing whether a trail describes the image "
             "better than point sources."
     )
+    maxTemplateRatio = pexConfig.RangeField(
+        dtype=float,
+        default=0.5,
+        min=0.0,
+        doc="Largest median flux of the template along a trail, as a fraction "
+            "of that of the difference image. A line of peaks on brighter "
+            "template flux is the residual of a badly subtracted source."
+    )
+    residualRadius = pexConfig.RangeField(
+        dtype=float,
+        default=2.5,
+        min=0.0,
+        doc="Peaks within this distance of a line that is the residual of a "
+            "badly subtracted source, in PSF FWHM, are kept in the same "
+            "diaSource, whether they are positive or negative."
+    )
 
 
 class DeblendDifferenceFootprintsTask(pipeBase.Task):
@@ -628,6 +644,11 @@ class DeblendDifferenceFootprintsTask(pipeBase.Task):
     many peaks it has.  They are proposed by positive peaks that lie on one
     line and are elongated along it, and fitted to the image.  The peaks that
     are not on trails are then grouped into spatial clusters.
+
+    A badly subtracted galaxy can also leave a line of positive peaks, often
+    with negative ones beside it.  It differs from a trail in that the template
+    is bright there.  Such a residual is kept as one diaSource, with both its
+    positive and negative peaks.
 
     A footprint with more than one trail or cluster is replaced by one
     footprint for each: the first stays on the original record and the rest
@@ -640,7 +661,7 @@ class DeblendDifferenceFootprintsTask(pipeBase.Task):
     ConfigClass = DeblendDifferenceFootprintsConfig
     _DefaultName = "deblendDifferenceFootprints"
 
-    def run(self, diaSources, difference):
+    def run(self, diaSources, difference, matchedTemplate):
         """Deblend the footprints of a diaSource catalog.
 
         Parameters
@@ -656,7 +677,9 @@ class DeblendDifferenceFootprintsTask(pipeBase.Task):
             clustering and influence scale, and its mask is updated in place:
             the ``NOT_DEBLENDED`` plane is set for footprints that can't be
             deblended, and for those left as detected because all their peaks
-            belong to one trailed source.
+            belong to one trailed source or residual.
+        matchedTemplate : `lsst.afw.image.ExposureF`
+            Warped and PSF-matched template that was subtracted.
 
         Returns
         -------
@@ -677,6 +700,7 @@ class DeblendDifferenceFootprintsTask(pipeBase.Task):
         nChildren = 0
         nSkipped = 0
         nTrails = 0
+        nResiduals = 0
         # Snapshot the records up front so appending children below does not
         # disturb this iteration.
         for source in list(diaSources):
@@ -693,36 +717,39 @@ class DeblendDifferenceFootprintsTask(pipeBase.Task):
                                len(footprint.getPeaks()))
                 footprint.getSpans().setMask(difference.mask, notDeblendedBitmask)
                 continue
-            trails = self._findTrails(footprint, difference, sigma)
+            trails, residuals = self._findTrails(footprint, difference, matchedTemplate, sigma)
             nTrails += len(trails)
-            footprints = _deblend_footprint(footprint, trails, sigma, linkingRadius,
+            nResiduals += len(residuals)
+            footprints = _deblend_footprint(footprint, trails + residuals, sigma, linkingRadius,
                                             self.config.maxContamination)
             if len(footprints) > 1:
                 self._extractRecords(diaSources, source, footprints, isDeblendedKey, isNegativeKey)
                 nFootprints += 1
                 nChildren += len(footprints) - 1
-            elif trails:
-                # All of the peaks belong to one trailed source, left as
-                # detected for the trailed source measurement.
+            elif trails or residuals:
+                # All of the peaks belong to one source, left as detected.
                 footprint.getSpans().setMask(difference.mask, notDeblendedBitmask)
 
         self.metadata["nDeblendedFootprints"] = nFootprints
         self.metadata["nDeblendedDiaSources"] = nChildren
         self.metadata["nSkipped"] = nSkipped
         self.metadata["nTrailedDiaSources"] = nTrails
+        self.metadata["nResidualDiaSources"] = nResiduals
         self.log.info("Deblended %d footprints into %d additional diaSources "
-                      "(%d skipped, %d trails)",
-                      nFootprints, nChildren, nSkipped, nTrails)
+                      "(%d skipped, %d trails, %d residuals of bad subtractions)",
+                      nFootprints, nChildren, nSkipped, nTrails, nResiduals)
         return pipeBase.Struct(diaSources=diaSources)
 
-    def _findTrails(self, footprint, difference, sigma):
-        """Find the trails in a footprint.
+    def _findTrails(self, footprint, difference, matchedTemplate, sigma):
+        """Find the trails, and the residuals that look like them, in a
+        footprint.
 
         The positions and alignments of the positive peaks propose lines.  The
         line with the most peaks is fitted to the pixels of the footprint, and
         is a trail if it describes them better than point sources do.  The
         peaks that the trail explains are then set aside, and the search
-        continues with the others.
+        continues with the others.  A trail on bright template flux is a
+        residual, and all of the peaks near it are set aside with it.
 
         Parameters
         ----------
@@ -730,6 +757,8 @@ class DeblendDifferenceFootprintsTask(pipeBase.Task):
             Footprint to search.
         difference : `lsst.afw.image.ExposureF`
             Difference image the footprint was detected on.
+        matchedTemplate : `lsst.afw.image.ExposureF`
+            Template that was subtracted.
         sigma : `float`
             Width of the PSF, in pixels.
 
@@ -737,6 +766,9 @@ class DeblendDifferenceFootprintsTask(pipeBase.Task):
         -------
         trails : `list` [`_Trail`]
             The trails, each with the rows of its peaks.
+        residuals : `list` [`_Trail`]
+            The residuals of badly subtracted sources, each with the rows of
+            its peaks.
         """
         fwhm = sigma*gaussian_sigma_to_fwhm
         peaks = footprint.getPeaks()
@@ -749,7 +781,7 @@ class DeblendDifferenceFootprintsTask(pipeBase.Task):
         pairs, angles, on_line = _find_lines(positions, alignments, self.config.trailTolerance*fwhm,
                                              self.config.minAlignment)
         if len(pairs) == 0:
-            return []
+            return [], []
         y, x = footprint.getSpans().indices()
         x0, y0 = difference.getXY0()
         image, mask, variance = (plane.array[y - y0, x - x0] for plane in
@@ -757,8 +789,12 @@ class DeblendDifferenceFootprintsTask(pipeBase.Task):
         good = (np.isfinite(image) & np.isfinite(variance) & (variance > 0)
                 & ((mask & difference.mask.getPlaneBitMask("NO_DATA")) == 0))
         pixels = x[good], y[good], image[good].astype(float), variance[good].astype(float)
+        x0, y0 = matchedTemplate.getXY0()
+        template = matchedTemplate.image.array[y[good] - y0, x[good] - x0]
 
-        trails = []
+        trails, residuals = [], []
+        # Peaks of either sign that are not on a trail or residual yet.
+        unassigned = np.ones(len(peaks), dtype=bool)
         usable = np.ones(len(pairs), dtype=bool)
         while np.any(usable):
             best = np.argmax(np.where(usable, np.sum(on_line & free, axis=1), 0))
@@ -778,12 +814,19 @@ class DeblendDifferenceFootprintsTask(pipeBase.Task):
             trail.peaks = np.flatnonzero(explained)
             if (len(trail.peaks) > 1
                     and _is_trail(*pixels, trail, positions[trail.peaks], sigma, self.config.psfError)):
-                trails.append(trail)
+                core = trail.distance(*pixels[:2]) < fwhm/2
+                if np.median(template[core]) > self.config.maxTemplateRatio*np.median(pixels[2][core]):
+                    near = trail.distance(*positions.T) < self.config.residualRadius*fwhm
+                    trail.peaks = np.flatnonzero(unassigned & near)
+                    residuals.append(trail)
+                else:
+                    trails.append(trail)
+                unassigned[trail.peaks] = False
                 free[trail.peaks] = False
                 usable &= np.all(free[pairs], axis=1)
             # Other pairs of the same peaks would propose this line again.
             usable &= ~np.all(np.isin(pairs, onLine), axis=1)
-        return trails
+        return trails, residuals
 
     def _extractRecords(self, diaSources, source, footprints, isDeblendedKey, isNegativeKey):
         """Write deblended footprints back to the catalog.

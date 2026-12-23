@@ -1865,7 +1865,7 @@ class TestNegativePeaks(lsst.utils.tests.TestCase):
         # Three peaks, spaced beyond the linking radius, so the footprint is
         # deblendable but exceeds maxPeaks.
         diaSources = self._makeDeblendableCatalog(task.schema, bbox, [(8, 20), (20, 20), (32, 20)])
-        result = task.deblend.run(diaSources, difference).diaSources
+        result = task.deblend.run(diaSources, difference, difference).diaSources
         self.assertEqual(len(result), 1)
         self.assertFalse(result[0]["is_deblended"])
         self.assertEqual(task.deblend.metadata["nSkipped"], 1)
@@ -1879,7 +1879,7 @@ class TestNegativePeaks(lsst.utils.tests.TestCase):
         difference, _ = makeTestImage(psfSize=1., x0=0, y0=0)
         bbox = geom.Box2I(geom.Point2I(0, 0), geom.Extent2I(40, 40))  # area 1600 > 100
         diaSources = self._makeDeblendableCatalog(task.schema, bbox, [(8, 20), (20, 20), (32, 20)])
-        result = task.deblend.run(diaSources, difference).diaSources
+        result = task.deblend.run(diaSources, difference, difference).diaSources
         self.assertEqual(len(result), 1)
         self.assertFalse(result[0]["is_deblended"])
         self.assertEqual(task.deblend.metadata["nSkipped"], 1)
