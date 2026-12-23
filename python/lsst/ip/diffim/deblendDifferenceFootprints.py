@@ -19,28 +19,26 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Deblend merged difference-image footprints by clustering their peaks.
+"""Deblend merged difference-image footprints by extracting trails, and then
+clustering the remaining peaks.
 """
 
 __all__ = ["DeblendDifferenceFootprintsConfig", "DeblendDifferenceFootprintsTask"]
 
 import dataclasses
-import functools
-import itertools
 
 from astropy.stats import gaussian_sigma_to_fwhm
 import numpy as np
-from scipy import ndimage
+from scipy.optimize import least_squares
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
+from scipy.special import erf
 
 import lsst.afw.detection
 import lsst.afw.geom
 import lsst.afw.image
-import lsst.afw.table
 import lsst.geom
-from lsst.meas.algorithms import FindGlintTrailsTask, fit_line
 import lsst.pex.config as pexConfig
 import lsst.pipe.base as pipeBase
 
@@ -49,36 +47,18 @@ import lsst.pipe.base as pipeBase
 _NEGATIVE_PEAK_FLAG = "merge_peak_negative"
 
 
-@dataclasses.dataclass
-class _DeblendedFootprint:
-    """The footprints resulting from deblending one multi-peak footprint.
-
-    Parameters
-    ----------
-    parent : `lsst.afw.detection.Footprint`
-        Footprint of the first cluster, set back on the original source record.
-    children : `list` [`lsst.afw.detection.Footprint`]
-        One new footprint per remaining cluster, each carrying that cluster's
-        peaks.
-    trails : `list` [`bool`]
-        Whether each footprint of ``[parent] + children`` holds clusters that
-        were merged as one trailed source.
-    """
-
-    parent: lsst.afw.detection.Footprint
-    children: list
-    trails: list
-
-
-def _cluster_peak_indices(peaks, linking_radius):
-    """Group a footprint's peaks into spatial clusters.
+def _cluster_peak_indices(positions, rows, linking_radius):
+    """Group peaks into spatial clusters.
 
     Peaks are clustered with a KD tree with spacing equal to the linking radius.
 
     Parameters
     ----------
-    peaks : `lsst.afw.detection.PeakCatalog`
-        Peaks of a single (merged) footprint.
+    positions : `numpy.ndarray`
+        ``(n, 2)`` array of the ``(x, y)`` positions of the peaks of a
+        footprint.
+    rows : `numpy.ndarray`
+        Rows of ``positions`` to group.
     linking_radius : `float`
         Maximum distance, in pixels, between two peaks for them to be
         clustered together.
@@ -86,52 +66,15 @@ def _cluster_peak_indices(peaks, linking_radius):
     Returns
     -------
     clusters : `list` [`list` [`int`]]
-        One entry per cluster, each a list of rows into ``peaks``.
+        One entry per cluster, each a list of rows into ``positions``.
     """
-    positions = np.array([(peak.getIx(), peak.getIy()) for peak in peaks], dtype=float)
-    n = len(positions)
-    if n <= 1:
-        return [list(range(n))]
-    pairs = cKDTree(positions).query_pairs(r=linking_radius, output_type="ndarray")
-    # Fill the sparse matrix in "coordinate" (COO) format
-    if len(pairs) == 0:
-        graph = coo_matrix((n, n))
-    else:
-        graph = coo_matrix((np.ones(len(pairs)), (pairs[:, 0], pairs[:, 1])), shape=(n, n))
+    n = len(rows)
+    if n == 0:
+        return []
+    pairs = cKDTree(positions[rows]).query_pairs(r=linking_radius, output_type="ndarray")
+    graph = coo_matrix((np.ones(len(pairs)), (pairs[:, 0], pairs[:, 1])), shape=(n, n))
     _, labels = connected_components(graph, directed=False)
-    return [np.nonzero(labels == label)[0].tolist() for label in np.unique(labels)]
-
-
-def _segment_on_mask(mask, origin, scale, start, end):
-    """Test whether the straight segment between two points lies entirely on
-    set pixels of a mask.
-
-    Parameters
-    ----------
-    mask : `numpy.ndarray` [`bool`]
-        Pixels to test against.
-    origin : `numpy.ndarray`
-        ``(x, y)`` pixel position of ``mask[0, 0]``.
-    scale : `float`
-        Pixels per unit of ``start`` and ``end``.
-    start, end : `numpy.ndarray`
-        ``(x, y)`` positions of the ends of the segment, as pixel coordinates
-        divided by ``scale``.
-
-    Returns
-    -------
-    on_mask : `bool`
-        Whether every pixel on an unbroken path of pixels along the segment
-        is set in ``mask``.
-    """
-    start = start*scale - origin
-    end = end*scale - origin
-    # Samples at most half a pixel apart round to the same or adjacent
-    # (possibly diagonal) pixels, so the pixels tested form an unbroken path.
-    # A pixel whose corner the segment barely clips may not be tested.
-    n_samples = int(np.ceil(2.0*np.hypot(*(end - start)))) + 1
-    x, y = np.linspace(start, end, n_samples).T
-    return bool(np.all(mask[np.rint(y).astype(int), np.rint(x).astype(int)]))
+    return [rows[labels == label].tolist() for label in np.unique(labels)]
 
 
 def _measure_alignments(difference, peaks, sigma, window, min_coverage):
@@ -182,7 +125,7 @@ def _measure_alignments(difference, peaks, sigma, window, min_coverage):
         dy, dx = np.mgrid[bbox.getMinY() - center.y:bbox.getMaxY() - center.y + 1,
                           bbox.getMinX() - center.x:bbox.getMaxX() - center.x + 1].astype(float)
         good = (np.isfinite(cutout.image.array) & np.isfinite(cutout.variance.array)
-                & ((cutout.mask.array & bad) == 0))
+                & (cutout.variance.array > 0) & ((cutout.mask.array & bad) == 0))
         image = np.where(good, cutout.image.array, 0.0)
         variance = np.where(good, cutout.variance.array, 0.0)
         r_sq = dx**2 + dy**2
@@ -207,287 +150,227 @@ def _measure_alignments(difference, peaks, sigma, window, min_coverage):
     return alignments
 
 
-def _is_continuous(line, trail, candidate, connected):
-    """Test whether a candidate cluster joins a trail without crossing a gap
-    in its footprint.
+def _find_lines(positions, alignments, tolerance, min_alignment):
+    """Find the lines that pass through peaks elongated along them.
+
+    A line is proposed through each pair of peaks. The peaks within
+    ``tolerance`` of a line that are elongated along it are on the line, and a
+    line is kept if both of the peaks that define it are.  Peaks that cannot be
+    measured are on no line.
 
     Parameters
     ----------
-    line : `lsst.meas.algorithms.FittedLine`
-        Line fit to the points of ``trail`` and ``candidate`` together.
-    trail : `numpy.ndarray`
-        ``(n, 2)`` array of the trail's points, as pixel coordinates divided
-        by the PSF FWHM.
-    candidate : `numpy.ndarray`
-        ``(m, 2)`` array of the candidate cluster's points, in the same units
-        as ``trail``.
-    connected : callable
-        Takes two positions and returns whether the segment between them lies
-        on the footprint.
-
-    Returns
-    -------
-    continuous : `bool`
-        Whether each candidate point is joined to its neighbors along the line.
-    """
-    points = np.concatenate((trail, candidate))
-    n_old = len(trail)
-    # Sort the points along the line. Each point is projected onto the line's
-    # direction, giving its distance along the trail from the line's center.
-    order = np.argsort((points - line.center) @ line.direction)
-    return all(connected(points[a], points[b]) for a, b in zip(order[:-1], order[1:])
-               if a >= n_old or b >= n_old)
-
-
-def _split_at_gaps(rows, points, connected):
-    """Split a line of points wherever the footprint has a gap between
-    neighbors along the line.
-
-    Parameters
-    ----------
-    rows : `list` [`int`]
-        Rows of ``points`` that are on the line.
-    points : `numpy.ndarray`
-        ``(n, 2)`` array of positions, as pixel coordinates divided by the PSF
-        FWHM.
-    connected : callable
-        Takes two positions and returns whether the segment between them lies
-        on the footprint.
-
-    Returns
-    -------
-    runs : `list` [`list` [`int`]]
-        The rows of each continuous piece of the line, in order along it.
-    """
-    xy = points[rows]
-    line = fit_line(*xy.T)
-    order = np.argsort((xy - line.center) @ line.direction)
-    runs = [[rows[order[0]]]]
-    for a, b in zip(order[:-1], order[1:]):
-        if not connected(xy[a], xy[b]):
-            runs.append([])
-        runs[-1].append(rows[b])
-    return runs
-
-
-def _grow_trail(members, points, absorbed, positive, tolerance, connected, aligned):
-    """Find the positive clusters that extend a trail while all its points
-    stay collinear and joined by the footprint.
-
-    A cluster is added when every point of the trail and the cluster lies
-    within ``tolerance`` of the line fit to them all, the cluster is elongated
-    along that line, and the footprint has no gaps between the cluster's
-    points and its neighbors. Clusters are added one at a time, best fit first,
-    so that clusters on the line fix its direction before a nearby peak off the
-    line is tested; such a peak then no longer fits and is left out of the
-    trail.
-
-    Parameters
-    ----------
-    members : `list` [`int`]
-        Clusters already in the trail.
-    points : `list` [`numpy.ndarray`]
-        ``(n, 2)`` array of the points that stand for each cluster on a line,
-        as pixel coordinates divided by the PSF FWHM.
-    absorbed : `list` [`bool`]
-        Whether each cluster already belongs to another.
-    positive : `list` [`bool`]
-        Whether all of each cluster's peaks are positive.
-    tolerance : `float`
-        Maximum distance, in PSF FWHM, of any point from the trail's line.
-    connected : callable
-        Takes two positions and returns whether the segment between them lies
-        on the footprint.
-    aligned : callable
-        Takes the index of a cluster and the direction of a line, and returns
-        whether the cluster is elongated along the line.
-
-    Returns
-    -------
-    members : `list` [`int`]
-        Clusters of the grown trail, starting with the original ``members``.
-    """
-    members = list(members)
-    trail = np.concatenate([points[index] for index in members])
-    while True:
-        best = None
-        best_residual = tolerance
-        for index in range(len(points)):
-            if index in members or absorbed[index] or not positive[index]:
-                continue
-            # Fit a new line to the trail and this cluster. A line fit to only
-            # a few closely spaced points on a trail can miss a distant cluster
-            # on the same trail, even if they have a good simultaneous fit.
-            xy = np.concatenate((trail, points[index]))
-            line = fit_line(*xy.T)
-            residual = np.max(line.distance(*xy.T))
-            if (residual <= best_residual and aligned(index, line.direction)
-                    and _is_continuous(line, trail, points[index], connected)):
-                best = index
-                best_residual = residual
-        if best is None:
-            return members
-        members.append(best)
-        trail = np.concatenate((trail, points[best]))
-
-
-def _merge_trail_clusters(clusters, positions, negative, find_lines, connected, min_points, tolerance,
-                          compact_span, linking_radius, alignments, min_alignment):
-    """Merge clusters of positive peaks that lie along one line.
-
-    Find lines among all the peaks of the positive clusters in the footprint,
-    and merge the clusters on each line into a trail that also absorbs the
-    other positive clusters on that line (see `_grow_trail`). A cluster whose
-    peaks span less than ``compact_span`` counts as a single point at its mean
-    position, while every peak of a wider cluster is a point. Only clusters
-    that are elongated along the line are merged, so that unrelated peaks that
-    happen to lie on one line stay separate. A trail starts from at least
-    ``min_points`` points on one line, or else from two clusters, and is kept
-    if it holds more than one cluster. A trail never spans a gap in the
-    footprint, but it may cross other clusters in the same footprint.
-
-    Parameters
-    ----------
-    clusters : `list` [`list` [`int`]]
-        Clusters of peaks within one footprint, as rows into its peaks.
     positions : `numpy.ndarray`
-        ``(n_peaks, 2)`` array of the peaks' positions, as pixel coordinates
-        divided by the PSF FWHM.
-    negative : `numpy.ndarray` [`bool`]
-        Whether each peak is negative.
-    find_lines : callable
-        Takes an ``(n, 2)`` array of positions and returns a list of lines,
-        each a list of rows into that array.
-    connected : callable
-        Takes two ``(x, y)`` positions, in the same units as ``positions``,
-        and returns whether the straight segment between them lies on the
-        footprint.
-    min_points : `int`
-        Minimum number of points on a line found by ``find_lines`` to start a
-        trail.
-    tolerance : `float`
-        Maximum distance, in PSF FWHM, of any point from a trail's line.
-    compact_span : `float`
-        Clusters whose peaks span less than this distance (in PSF FWHM) will
-        be considered as a single point for line fitting.
-    linking_radius : `float`
-        Maximum distance, in PSF FWHM, between two peaks for them to be
-        clustered together.
+        ``(n, 2)`` array of the ``(x, y)`` positions of the peaks.
     alignments : `numpy.ndarray`
-        ``(n_peaks, 3)`` array of the elongation of the image around each peak
-        and its uncertainty; see `_measure_alignments`.
+        ``(n, 3)`` array of the elongation of each peak; see
+        `_measure_alignments`.
+    tolerance : `float`
+        Largest distance of a peak from a line it is on, in the units of
+        ``positions``.
     min_alignment : `float`
-        Smallest alignment with a line that a cluster may have, within its
-        uncertainty, to be part of a trail.
+        Smallest alignment with a line, within its uncertainty, of a peak that
+        is on it.
 
     Returns
     -------
-    clusters : `list` [`list` [`int`]]
-        The merged clusters.
-    trails : `list` [`bool`]
-        Whether each returned cluster was merged as a trailed source.
+    pairs : `numpy.ndarray`
+        ``(m, 2)`` array of the rows of the peaks that define each line.
+    angles : `numpy.ndarray`
+        Angle of each line from the x axis, in radians.
+    on_line : `numpy.ndarray` [`bool`]
+        ``(m, n)`` array of whether each peak is on each line.
     """
-    clusters = [list(cluster) for cluster in clusters]
-    # Make a cluster of each positive peak that may be removed from a cluster
-    # with negative peaks to join a trail. Record the cluster it came from.
-    origins = {}
-    for index, cluster in enumerate(list(clusters)):
-        lobes = positions[[peak for peak in cluster if negative[peak]]]
-        if len(lobes) == 0:
-            continue
-        free = [peak for peak in cluster
-                if not negative[peak] and np.min(np.hypot(*(lobes - positions[peak]).T)) > linking_radius]
-        clusters[index] = [peak for peak in cluster if peak not in free]
-        for peak in free:
-            origins[len(clusters)] = index
-            clusters.append([peak])
-    positive = [not np.any(negative[cluster]) for cluster in clusters]
-    absorbed = [False]*len(clusters)
-    trails = [False]*len(clusters)
-    compact = [np.max(np.hypot(*(positions[cluster][:, np.newaxis] - positions[cluster]).T)) < compact_span
-               for cluster in clusters]
-    points = [positions[cluster].mean(axis=0, keepdims=True) if small else positions[cluster]
-              for cluster, small in zip(clusters, compact)]
+    pairs = np.stack(np.triu_indices(len(positions), 1), axis=-1)
+    dx, dy = (positions[pairs[:, 1]] - positions[pairs[:, 0]]).T
+    angles = np.arctan2(dy, dx)
+    plus, cross, error = alignments.T
 
-    def aligned(index, direction):
-        """Whether a cluster is elongated along a line, within the uncertainty
-        of its measured peaks; never true if none were measured.
+    def aligned(peaks, angles):
+        """Whether peaks are elongated along lines at some angles."""
+        alignment = plus[peaks]*np.cos(2*angles) + cross[peaks]*np.sin(2*angles)
+        return alignment + error[peaks] >= min_alignment
+
+    keep = aligned(pairs[:, 0], angles) & aligned(pairs[:, 1], angles)
+    pairs, angles = pairs[keep], angles[keep]
+    dx, dy = np.moveaxis(positions - positions[pairs[:, 0], np.newaxis], -1, 0)
+    distance = np.abs(dx*np.sin(angles)[:, np.newaxis] - dy*np.cos(angles)[:, np.newaxis])
+    return pairs, angles, (distance <= tolerance) & aligned(np.arange(len(positions)), angles[:, np.newaxis])
+
+
+@dataclasses.dataclass
+class _Trail:
+    """Uniform line convolved with a Gaussian PSF.
+
+    Parameters
+    ----------
+    center : `numpy.ndarray`
+        ``(x, y)`` position of the center.
+    angle : `float`
+        Angle from the x axis, in radians.
+    length : `float`
+        Length of the line, in pixels.
+    brightness : `float`
+        Image value along the middle of a long trail.
+    peaks : `numpy.ndarray`, optional
+        Rows of the peaks of the footprint that belong to the trail.
+    """
+
+    center: np.ndarray
+    angle: float
+    length: float
+    brightness: float
+    peaks: np.ndarray = None
+
+    def offsets(self, x, y):
+        """Offsets of positions from the center along the line, and from the
+        line.
+
+        Parameters
+        ----------
+        x, y : `numpy.ndarray`
+            Positions.
+
+        Returns
+        -------
+        along, across : `numpy.ndarray`
+            Offsets, in pixels.
         """
-        measured = alignments[clusters[index]]
-        measured = measured[np.isfinite(measured[:, 0])]
-        if len(measured) == 0:
-            return False
-        plus, cross = measured[:, :2].mean(axis=0)
-        error = np.sqrt(np.sum(measured[:, 2]**2))/len(measured)
-        alignment = plus*(direction[0]**2 - direction[1]**2) + cross*2*direction[0]*direction[1]
-        return alignment + error >= min_alignment
+        dx, dy = x - self.center[0], y - self.center[1]
+        cos, sin = np.cos(self.angle), np.sin(self.angle)
+        return dx*cos + dy*sin, dy*cos - dx*sin
 
-    def join(members):
-        """Merge the clusters of a trail into its first."""
-        seed = members[0]
-        for index in members[1:]:
-            clusters[seed] = clusters[seed] + clusters[index]
-            points[seed] = np.concatenate((points[seed], points[index]))
-            absorbed[index] = True
-        trails[seed] = True
+    def distance(self, x, y):
+        """Distances of positions from the closest point of the trail.
 
-    candidates = [index for index in range(len(clusters)) if positive[index]]
-    # The cluster that each of the points searched for lines belongs to.
-    owners = np.repeat(candidates, [len(points[index]) for index in candidates])
-    if len(owners) >= min_points:
-        xy = np.concatenate([points[index] for index in candidates])
-        for line in find_lines(xy):
-            for run in _split_at_gaps(line, xy, connected):
-                if len(run) < min_points:
-                    continue
-                direction = fit_line(*xy[run].T).direction
-                # Aligned clusters with all of their points on this piece of
-                # the line. Lines may share points, and a trail grown from an
-                # earlier line may already hold some of this one.
-                members = [index for index in np.unique(owners[run])
-                           if np.sum(owners[run] == index) == len(points[index])
-                           and not absorbed[index] and not trails[index] and aligned(index, direction)]
-                if sum(len(points[index]) for index in members) >= min_points:
-                    members = _grow_trail(members, points, absorbed, positive, tolerance, connected, aligned)
-                    if len(members) > 1:
-                        join(members)
+        Parameters
+        ----------
+        x, y : `numpy.ndarray`
+            Positions.
 
-    # A short trail may have only two clusters. Any two points are on a line,
-    # so this relies on both clusters being aligned with it. Start from the
-    # closest pairs, which are the least likely to skip over a cluster.
-    def separation(pair):
-        """Smallest distance between the points of two clusters."""
-        return np.min(np.hypot(*(points[pair[0]][:, np.newaxis] - points[pair[1]]).T))
+        Returns
+        -------
+        distance : `numpy.ndarray`
+            Distances, in pixels.
+        """
+        along, across = self.offsets(x, y)
+        return np.hypot(np.maximum(np.abs(along) - self.length/2, 0), across)
 
-    for first, second in sorted(itertools.combinations(candidates, 2), key=separation):
-        if any(absorbed[index] or trails[index] for index in (first, second)):
-            continue
-        xy = np.concatenate((points[first], points[second]))
-        line = fit_line(*xy.T)
-        if (np.max(line.distance(*xy.T)) <= tolerance
-                and aligned(first, line.direction) and aligned(second, line.direction)
-                and _is_continuous(line, points[first], points[second], connected)):
-            join(_grow_trail([first, second], points, absorbed, positive, tolerance, connected, aligned))
+    def model(self, x, y, sigma):
+        """Image of the trail at some positions, and its derivatives.
 
-    # Peaks that joined no trail go back to the clusters they came from.
-    for index, origin in origins.items():
-        if not absorbed[index] and not trails[index]:
-            clusters[origin] = clusters[origin] + clusters[index]
-            absorbed[index] = True
+        Parameters
+        ----------
+        x, y : `numpy.ndarray`
+            Positions.
+        sigma : `float`
+            Width of the PSF, in pixels.
 
-    keep = [index for index in range(len(clusters)) if not absorbed[index]]
-    return [clusters[index] for index in keep], [trails[index] for index in keep]
+        Returns
+        -------
+        image : `numpy.ndarray`
+            Values of the image.
+        derivatives : `numpy.ndarray`
+            ``(n, 5)`` array of the derivatives by the center x and y, angle,
+            length, and brightness.
+        """
+        along, across = self.offsets(x, y)
+        width = np.sqrt(2)*sigma
+        ends = [(along + self.length/2)/width, (along - self.length/2)/width]
+        profile = np.exp(-(across/width)**2)/2
+        slopes = [2/np.sqrt(np.pi)/width*self.brightness*profile*np.exp(-end**2) for end in ends]
+        profile *= erf(ends[0]) - erf(ends[1])
+        image = self.brightness*profile
+        by_along, by_across = slopes[0] - slopes[1], -2*across/width**2*image
+        cos, sin = np.cos(self.angle), np.sin(self.angle)
+        by_x, by_y = sin*by_across - cos*by_along, -cos*by_across - sin*by_along
+        by_angle = across*by_along - along*by_across
+        by_length = (slopes[0] + slopes[1])/2
+        return image, np.stack([by_x, by_y, by_angle, by_length, profile], axis=-1)
 
 
-def _merge_clusters(clusters, contamination, n_peaks, max_contamination, negative, trail):
+def _fit_trail(x, y, image, variance, trail, sigma):
+    """Fit a trail to pixels, with little weight for those of other sources.
+
+    Parameters
+    ----------
+    x, y, image, variance : `numpy.ndarray`
+        Positions, values and variances of the pixels.
+    trail : `_Trail`
+        First guess. Only pixels within 2 PSF FWHM of it are fitted.
+    sigma : `float`
+        Width of the PSF, in pixels.
+
+    Returns
+    -------
+    trail : `_Trail`
+        The fitted trail.
+    """
+    reach = 2*gaussian_sigma_to_fwhm*sigma
+    near = trail.distance(x, y) < reach
+    x, y, image, weight = x[near], y[near], image[near], 1/np.sqrt(variance[near])
+
+    def residuals(parameters):
+        return (_Trail(parameters[:2], *parameters[2:]).model(x, y, sigma)[0] - image)*weight
+
+    def jacobian(parameters):
+        return _Trail(parameters[:2], *parameters[2:]).model(x, y, sigma)[1]*weight[:, np.newaxis]
+
+    # The pixels do not constrain the length beyond their own extent.
+    upper = [np.inf, np.inf, np.inf, trail.length + 2*reach, np.inf]
+    fit = least_squares(residuals, [*trail.center, trail.angle, trail.length, trail.brightness], jac=jacobian,
+                        bounds=([-np.inf, -np.inf, -np.inf, 0, 0], upper), loss="soft_l1", f_scale=2,
+                        x_scale=[1, 1, 2/trail.length, 1, trail.brightness], max_nfev=20)
+    return _Trail(fit.x[:2], *fit.x[2:])
+
+
+def _is_trail(x, y, image, variance, trail, positions, sigma, psf_error):
+    """Test whether a trail describes the image better than point sources.
+
+    Parameters
+    ----------
+    x, y, image, variance : `numpy.ndarray`
+        Positions, values and variances of the pixels.
+    trail : `_Trail`
+        The fitted trail.
+    positions : `numpy.ndarray`
+        ``(n, 2)`` array of the positions of the peaks on the trail.
+    sigma : `float`
+        Width of the PSF, in pixels.
+    psf_error : `float`
+        Error of the PSF model, as a fraction of the brightness of a source.
+
+    Returns
+    -------
+    is_trail : `bool`
+        Whether the trail is the better model.
+    """
+    near = trail.distance(x, y) < gaussian_sigma_to_fwhm*sigma
+    x, y, image, variance = x[near], y[near], image[near], variance[near]
+    line = trail.model(x, y, sigma)[0]
+    dx, dy = np.subtract.outer(x, positions[:, 0])/sigma, np.subtract.outer(y, positions[:, 1])/sigma
+    point = np.exp(-(dx**2 + dy**2)/2)
+    # The terms with the slopes of the PSF allow for errors of the positions.
+    design = np.concatenate([point, dx*point, dy*point], axis=1)
+    normal = design.T @ (design/variance[:, np.newaxis])
+    # Keep the solution finite for peaks on masked pixels.
+    normal[np.diag_indices_from(normal)] += 1e-6*np.max(np.diag(normal))
+    points = design @ np.linalg.solve(normal, design.T @ (image/variance))
+    variance = variance + (psf_error*np.maximum(line, points))**2
+    # Limit the weight of pixels that neither model explains, and allow for
+    # the number of parameters of each.
+    costs = [np.sum(np.minimum((image - model)**2/variance, 9)) + parameters*np.log(len(x))
+             for model, parameters in ((line, 5), (points, design.shape[1]))]
+    return costs[0] < costs[1]
+
+
+def _merge_clusters(clusters, contamination, max_contamination):
     """Merge clusters whose mutual PSF-flux contamination exceeds the limit.
 
     Two clusters are merged when, at one cluster's peak, the summed
     contamination from the other cluster exceeds a ``max_contamination``
     fraction of that peak's own PSF flux.  Merging repeats until every
-    surviving cluster's peaks are contaminated by less than the limit.  A
-    trailed source and a cluster that holds a negative peak are never merged
-    with each other, so that a trail crossing a dipole is preserved.
+    surviving cluster's peaks are contaminated by less than the limit.
 
     Parameters
     ----------
@@ -496,15 +379,9 @@ def _merge_clusters(clusters, contamination, n_peaks, max_contamination, negativ
     contamination : `numpy.ndarray`
         ``(n_peaks, n_peaks)`` array where ``contamination[p, j]`` is the
         fractional PSF-flux contamination peak ``p`` imposes on peak ``j``.
-    n_peaks : `int`
-        Number of peaks.
     max_contamination : `float`
         Maximum fractional contamination a peak may receive from another
         cluster before the two clusters are merged.
-    negative : `numpy.ndarray` [`bool`]
-        Whether each peak is negative.
-    trail : `numpy.ndarray` [`bool`]
-        Whether each peak belongs to a trailed source.
 
     Returns
     -------
@@ -512,32 +389,22 @@ def _merge_clusters(clusters, contamination, n_peaks, max_contamination, negativ
         The merged clusters.
     """
     clusters = [list(cluster) for cluster in clusters]
-    while True:
-        owner = [0]*n_peaks
-        for index, cluster in enumerate(clusters):
-            for peak in cluster:
-                owner[peak] = index
-        is_trail = np.array([np.any(trail[cluster]) for cluster in clusters])
-        has_negative = np.array([np.any(negative[cluster]) for cluster in clusters])
+    merged = True
+    while merged:
         merged = False
-        for j in range(n_peaks):
-            # Total contamination of peak j from each cluster; a peak is not
+        for owner, peak in [(index, peak) for index, cluster in enumerate(clusters) for peak in cluster]:
+            # Total contamination of the peak from each cluster; a peak is not
             # contaminated by its own cluster.
-            received = np.array([contamination[cluster, j].sum() for cluster in clusters])
-            received[owner[j]] = 0.0
-            if is_trail[owner[j]]:
-                received[has_negative] = 0.0
-            if has_negative[owner[j]]:
-                received[is_trail] = 0.0
+            received = np.array([contamination[cluster, peak].sum() for cluster in clusters])
+            received[owner] = 0.0
             worst = int(np.argmax(received))
             if received[worst] > max_contamination:
-                low, high = sorted((owner[j], worst))
+                low, high = sorted((owner, worst))
                 clusters[low] = clusters[low] + clusters[high]
                 del clusters[high]
                 merged = True
                 break
-        if not merged:
-            return clusters
+    return clusters
 
 
 def _spans_to_bool(span_set, bbox):
@@ -560,53 +427,42 @@ def _footprint_from_bool(pixels, bbox, peak_schema, region):
     return footprint
 
 
-def _deblend_footprint(footprint, clusters, sigma, max_contamination=0.05, trails=None):
-    """Extract every cluster of peaks from a footprint into new footprints.
+def _deblend_footprint(footprint, trails, sigma, linking_radius, max_contamination=0.05):
+    """Extract trails and clusters of the other peaks into new footprints.
 
-    Nearby clusters are first merged when the PSF-flux contamination one would
-    impose on the other exceeds ``max_contamination``; each remaining cluster
-    is then extracted into its own footprint.  Peak amplitudes are the
-    detection significance (``peak['significance']``), used as a proxy for
-    relative flux.  A peak whose significance is not positive and finite is
-    given the smallest usable significance in the footprint.  A cluster that
-    absorbs a trailed source becomes a trailed source, and can never hold a
-    negative peak.
+    The peaks that are not on trails are clustered, and nearby clusters are
+    merged when the PSF-flux contamination one would impose on the other
+    exceeds ``max_contamination``.  Each trail and each cluster is then
+    extracted into its own footprint.  Peak amplitudes are the detection
+    significance (``peak['significance']``), used as a proxy for relative
+    flux.  A peak whose significance is not positive and finite is given the
+    smallest usable significance in the footprint.
 
     Parameters
     ----------
     footprint : `lsst.afw.detection.Footprint`
         The multi-peak footprint to deblend.
-    clusters : `list` [`list` [`int`]]
-        Clusters of peaks within the footprint, as rows into
-        ``footprint.getPeaks()``.
+    trails : `list` [`_Trail`]
+        Trails in the footprint.
     sigma : `float`
         Width (in pixels) of the 2D Gaussian used to weight each peak's
         influence on the footprint pixels.
+    linking_radius : `float`
+        Maximum distance, in pixels, between two peaks for them to be
+        clustered together.
     max_contamination : `float`, optional
         Maximum fractional PSF-flux contamination a source may receive from a
         neighboring cluster before the two are merged.
-    trails : `list` [`bool`], optional
-        Whether each of ``clusters`` is a trailed source; none are if `None`.
 
     Returns
     -------
-    result : `_DeblendedFootprint` or `None`
-        The parent footprint (kept on the original record) and the new
-        footprints, or `None` if the footprint did not split into more than
-        one cluster and holds no trailed source.  A footprint whose clusters
-        all merged into one trailed source is returned unchanged as the
-        parent, with no children.
+    footprints : `list` [`lsst.afw.detection.Footprint`]
+        The footprints of the trails, followed by those of the clusters.  This
+        is only the original footprint if it holds a single source.
     """
-    if trails is None:
-        trails = [False]*len(clusters)
-    trail_peaks = {peak for cluster, trail in zip(clusters, trails) if trail for peak in cluster}
     peaks = footprint.getPeaks()
-    n_peaks = len(peaks)
-    peak_schema = peaks.getSchema()
-
     positions = np.array([(peak.getIx(), peak.getIy()) for peak in peaks], dtype=int)
     amplitudes = np.array([peak["significance"] for peak in peaks], dtype=float)
-    negative = np.array([peak[_NEGATIVE_PEAK_FLAG] for peak in peaks], dtype=bool)
     # Detection sets every significance to zero for the "value" and
     # "variance" threshold types, and a peak on a pixel of bad variance has
     # none either.
@@ -624,89 +480,59 @@ def _deblend_footprint(footprint, clusters, sigma, max_contamination=0.05, trail
     # the Gaussian-PSF flux overlap scaled by the significance (flux) ratio.
     contamination = (amplitudes[:, np.newaxis]/amplitudes[np.newaxis, :])*np.exp(-dist_sq*inv_four_sigma_sq)
 
-    clusters = _merge_clusters(clusters, contamination, n_peaks, max_contamination, negative,
-                               np.isin(np.arange(n_peaks), list(trail_peaks)))
-    trails = [any(peak in trail_peaks for peak in cluster) for cluster in clusters]
+    on_trail = np.zeros(len(peaks), dtype=bool)
+    for trail in trails:
+        on_trail[trail.peaks] = True
+    clusters = _merge_clusters(_cluster_peak_indices(positions, np.flatnonzero(~on_trail), linking_radius),
+                               contamination, max_contamination)
+    members = [trail.peaks for trail in trails] + clusters
+    if len(members) < 2:
+        return [footprint]
 
-    # Extract every cluster into its own source; skip footprints that did not
-    # split into more than one cluster.
-    if len(clusters) < 2:
-        if trails[0]:
-            return _DeblendedFootprint(parent=footprint, children=[], trails=[True])
-        return None
-
-    # Assign every footprint pixel to the cluster of highest influence.
+    # Assign every footprint pixel to the source of highest influence.
     # Influences are compared as logarithms, which stay finite at any
     # distance from the peaks, and only at the pixels of the footprint.
     bbox = footprint.getBBox()
-    min_x, min_y = bbox.getMinX(), bbox.getMinY()
     footprint_mask = _spans_to_bool(footprint.getSpans(), bbox)
-    rows_y, rows_x = np.nonzero(footprint_mask)
-    log_amplitudes = np.log(amplitudes)
+    pixels_y, pixels_x = np.nonzero(footprint_mask)
+    x, y = pixels_x + bbox.getMinX(), pixels_y + bbox.getMinY()
 
-    def log_influence(index, x, y):
-        """Logarithm of a cluster's influence at the pixels ``(x, y)``."""
-        cluster = clusters[index]
+    def log_influence(index):
+        """Logarithm of a source's influence at each pixel."""
+        rows = members[index]
+        if index < len(trails):
+            # A trail has the same influence all along its line, so that a
+            # neighbor does not take the pixels between two of its peaks.
+            return np.log(np.median(amplitudes[rows])) - trails[index].distance(x, y)**2*inv_two_sigma_sq
         value = np.full(len(x), -np.inf)
-        for peak in cluster:
+        for peak in rows:
             r_sq = (x - positions[peak, 0])**2 + (y - positions[peak, 1])**2
-            np.logaddexp(value, log_amplitudes[peak] - r_sq*inv_two_sigma_sq, out=value)
-        if trails[index]:
-            # Spread a trail's influence along the segment between its end
-            # peaks, so that a neighbor beside a gap between its crests does
-            # not cut its footprint in two.
-            rows = [peak for peak in cluster if peak in trail_peaks]
-            line = fit_line(positions[rows, 0], positions[rows, 1])
-            along = (positions[rows] - line.center) @ line.direction
-            dx = x - line.center[0]
-            dy = y - line.center[1]
-            t = np.clip(dx*line.direction[0] + dy*line.direction[1], along.min(), along.max())
-            d_sq = (dx - t*line.direction[0])**2 + (dy - t*line.direction[1])**2
-            np.maximum(value, np.log(np.median(amplitudes[rows])) - d_sq*inv_two_sigma_sq, out=value)
+            np.logaddexp(value, np.log(amplitudes[peak]) - r_sq*inv_two_sigma_sq, out=value)
         return value
 
-    def assign(x, y, exclude=None):
-        """Most influential cluster at each pixel, skipping ``exclude``."""
-        candidates = [index for index in range(len(clusters)) if index != exclude]
-        best = np.full(len(x), -np.inf)
-        owner = np.full(len(x), candidates[0])
-        for index in candidates:
-            value = log_influence(index, x, y)
-            better = value > best
-            owner[better] = index
-            best[better] = value[better]
-        return owner
-
+    best = np.full(len(x), -np.inf)
+    owner = np.zeros(len(x), dtype=int)
+    for index in range(len(members)):
+        value = log_influence(index)
+        better = value > best
+        owner[better] = index
+        best[better] = value[better]
     labels = np.full(footprint_mask.shape, -1)
-    labels[rows_y, rows_x] = assign(rows_x + min_x, rows_y + min_y)
-    # Guarantee each cluster owns its own peak
-    for index, cluster in enumerate(clusters):
-        for peak in cluster:
-            labels[positions[peak, 1] - min_y, positions[peak, 0] - min_x] = index
-    # Give any piece of a trail holding none of its peaks to the next most
-    # influential cluster.
-    for index, cluster in enumerate(clusters):
-        if not trails[index]:
-            continue
-        pieces, _ = ndimage.label(footprint_mask & (labels == index))
-        held = [pieces[positions[peak, 1] - min_y, positions[peak, 0] - min_x] for peak in cluster]
-        stray = (pieces > 0) & ~np.isin(pieces, held)
-        if np.any(stray):
-            stray_y, stray_x = np.nonzero(stray)
-            labels[stray_y, stray_x] = assign(stray_x + min_x, stray_y + min_y, exclude=index)
+    labels[pixels_y, pixels_x] = owner
+    # Guarantee each source owns its own peaks.
+    for index, rows in enumerate(members):
+        labels[positions[rows, 1] - bbox.getMinY(), positions[rows, 0] - bbox.getMinX()] = index
 
-    # One footprint per cluster, carrying that cluster's peaks.
-    region = footprint.getRegion()
+    # One footprint per source, carrying that source's peaks.
     footprints = []
-    for index, cluster in enumerate(clusters):
-        fp = _footprint_from_bool(footprint_mask & (labels == index), bbox, peak_schema, region)
+    for index, rows in enumerate(members):
+        new_footprint = _footprint_from_bool(footprint_mask & (labels == index), bbox, peaks.getSchema(),
+                                             footprint.getRegion())
         # Keep the peaks in the order they have in the original footprint.
-        for peak in sorted(cluster):
-            fp.getPeaks().append(peaks[peak])
-        footprints.append(fp)
-
-    # The first cluster stays on the original record; the rest are new records.
-    return _DeblendedFootprint(parent=footprints[0], children=footprints[1:], trails=trails)
+        for row in sorted(rows):
+            new_footprint.getPeaks().append(peaks[int(row)])
+        footprints.append(new_footprint)
+    return footprints
 
 
 class DeblendDifferenceFootprintsConfig(pexConfig.Config):
@@ -746,21 +572,23 @@ class DeblendDifferenceFootprintsConfig(pexConfig.Config):
             "Contamination is the Gaussian-PSF flux overlap scaled by the "
             "neighbor-to-source significance ratio."
     )
-    compactClusterSpan = pexConfig.Field(
+    trailTolerance = pexConfig.RangeField(
         dtype=float,
-        default=1.5,
-        doc="Clusters whose peaks span less than this distance (in PSF FWHM) "
-            "will be treated as one point at their mean position."
+        default=0.35,
+        min=0.0,
+        inclusiveMin=False,
+        doc="Largest distance of a peak from a line through two other peaks, "
+            "in PSF FWHM, to count as on that line when searching for trails."
     )
     minAlignment = pexConfig.Field(
         dtype=float,
         default=0.35,
-        doc="Smallest alignment that a cluster of peaks may have with a line, "
-            "within its uncertainty, to be kept together with other clusters "
-            "as one trailed source. The alignment measures how elongated the "
-            "difference image is along the line at the position of each peak: "
-            "it is 1 on a long trail, 0 for a point source, and negative "
-            "between the lobes of a dipole."
+        doc="Smallest alignment that a peak may have with a line, within its "
+            "uncertainty, to count as on that line when searching for trails. "
+            "The alignment measures how elongated the difference image is "
+            "along the line at the position of the peak: it is 1 on a long "
+            "trail, 0 for a point source, and negative between the lobes of a "
+            "dipole."
     )
     alignmentWindow = pexConfig.RangeField(
         dtype=float,
@@ -778,58 +606,42 @@ class DeblendDifferenceFootprintsConfig(pexConfig.Config):
         max=1.0,
         inclusiveMax=True,
         doc="Smallest fraction of the alignment window that must be on the "
-            "image and not masked NO_DATA. Peaks with less are never part of "
-            "a trail with other clusters."
+            "image and not masked NO_DATA. Peaks with less are not used when "
+            "searching for trails."
     )
-    findTrails = pexConfig.ConfigurableField(
-        target=FindGlintTrailsTask,
-        doc="Subtask to find lines of positive peaks within a footprint, "
-            "which are kept together as one trailed source. Peak "
-            "positions are passed in units of the PSF FWHM, so its ``radius`` "
-            "and ``threshold`` are in FWHM rather than pixels; ``threshold`` "
-            "also limits how far any peak of a trail may lie from its line."
+    psfError = pexConfig.RangeField(
+        dtype=float,
+        default=0.1,
+        min=0.0,
+        doc="Error of the PSF model, as a fraction of the brightness of a "
+            "source. Smaller differences between the image and the models "
+            "count less when testing whether a trail describes the image "
+            "better than point sources."
     )
-
-    def setDefaults(self):
-        super().setDefaults()
-        self.findTrails.bad_flags = []
-        # Larger than any footprint the size limits allow.
-        self.findTrails.radius = 1000.0
-        self.findTrails.min_points = 3
-        # Determined empirically from injected trails, in units of the PSF
-        # FWHM.
-        self.findTrails.threshold = 0.35
 
 
 class DeblendDifferenceFootprintsTask(pipeBase.Task):
-    """Deblend merged difference-image footprints by clustering their peaks.
+    """Deblend merged difference-image footprints by extracting trails, and
+    then clustering the remaining peaks.
 
-    Each footprint whose peaks split into more than one spatial cluster is
-    replaced by one footprint per cluster: the first cluster stays on the
-    original record and the rest become new diaSources.  Footprint pixels are
-    assigned to the cluster of highest Gaussian-weighted influence.  Footprints
-    that are too large or have too many peaks are left un-deblended.
+    Trails are found first, so that a trailed source is one diaSource however
+    many peaks it has.  They are proposed by positive peaks that lie on one
+    line and are elongated along it, and fitted to the image.  The peaks that
+    are not on trails are then grouped into spatial clusters.
 
-    Clusters of positive peaks that lie along one line, and are elongated along
-    it, are merged first, so that a trailed source is not split into several
-    diaSources: the trailed source measurement handles them as long as their
-    peaks share one footprint.  A trailed source that crosses a dipole is kept
-    apart from it, and its footprint may then be in more than one piece.
+    A footprint with more than one trail or cluster is replaced by one
+    footprint for each: the first stays on the original record and the rest
+    become new diaSources.  Footprint pixels are assigned to the trail or
+    cluster of highest Gaussian-weighted influence.  The footprint of a trail
+    that is crossed by another source may be in more than one piece.
+    Footprints that are too large or have too many peaks are left un-deblended.
     """
 
     ConfigClass = DeblendDifferenceFootprintsConfig
     _DefaultName = "deblendDifferenceFootprints"
 
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.makeSubtask("findTrails")
-        self._lineSchema = lsst.afw.table.SourceTable.makeMinimalSchema()
-        self._lineCentroidKey = lsst.afw.table.Point2DKey.addFields(
-            self._lineSchema, "centroid", "Peak position, as pixel coordinates divided by the PSF FWHM", "")
-        self._lineSchema.getAliasMap().set("slot_Centroid", "centroid")
-
     def run(self, diaSources, difference):
-        """Deblend the multi-cluster footprints of a diaSource catalog.
+        """Deblend the footprints of a diaSource catalog.
 
         Parameters
         ----------
@@ -855,8 +667,7 @@ class DeblendDifferenceFootprintsTask(pipeBase.Task):
                 The updated catalog (`lsst.afw.table.SourceCatalog`).
         """
         sigma = difference.psf.computeShape(difference.psf.getAveragePosition()).getDeterminantRadius()
-        fwhm = sigma*gaussian_sigma_to_fwhm
-        linkingRadius = self.config.clusterRadius*fwhm
+        linkingRadius = self.config.clusterRadius*sigma*gaussian_sigma_to_fwhm
         isDeblendedKey = diaSources.schema.find("is_deblended").key
         isNegativeKey = diaSources.schema.find("is_negative").key
         difference.mask.addMaskPlane("NOT_DEBLENDED")
@@ -872,13 +683,6 @@ class DeblendDifferenceFootprintsTask(pipeBase.Task):
             footprint = source.getFootprint()
             if footprint is None or len(footprint.getPeaks()) < 2:
                 continue
-            peaks = footprint.getPeaks()
-            negative = np.array([peak[_NEGATIVE_PEAK_FLAG] for peak in peaks], dtype=bool)
-            clusters = _cluster_peak_indices(peaks, linkingRadius)
-            # A trail can still be extracted from a single cluster with
-            # negative peaks.
-            if len(clusters) < 2 and not np.any(negative):
-                continue
             # Leave very large footprints un-deblended
             if (footprint.getArea() > self.config.maxFootprintArea
                     or footprint.getBBox().getArea() > self.config.maxFootprintBBoxArea
@@ -889,27 +693,15 @@ class DeblendDifferenceFootprintsTask(pipeBase.Task):
                                len(footprint.getPeaks()))
                 footprint.getSpans().setMask(difference.mask, notDeblendedBitmask)
                 continue
-            positions = np.array([(peak.getIx(), peak.getIy()) for peak in peaks], dtype=float)/fwhm
-            bbox = footprint.getBBox()
-            connected = functools.partial(_segment_on_mask, _spans_to_bool(footprint.getSpans(), bbox),
-                                          np.array([bbox.getMinX(), bbox.getMinY()]), fwhm)
-            alignments = _measure_alignments(difference, peaks, sigma, self.config.alignmentWindow*sigma,
-                                             self.config.minAlignmentCoverage)
-            clusters, trails = _merge_trail_clusters(clusters, positions, negative, self._findLines,
-                                                     connected, self.findTrails.config.min_points,
-                                                     self.findTrails.config.threshold,
-                                                     self.config.compactClusterSpan,
-                                                     self.config.clusterRadius,
-                                                     alignments, self.config.minAlignment)
-            result = _deblend_footprint(footprint, clusters, sigma, self.config.maxContamination, trails)
-            if result is None:
-                continue
-            nTrails += sum(result.trails)
-            if result.children:
-                self._extractRecords(diaSources, source, result, isDeblendedKey, isNegativeKey)
+            trails = self._findTrails(footprint, difference, sigma)
+            nTrails += len(trails)
+            footprints = _deblend_footprint(footprint, trails, sigma, linkingRadius,
+                                            self.config.maxContamination)
+            if len(footprints) > 1:
+                self._extractRecords(diaSources, source, footprints, isDeblendedKey, isNegativeKey)
                 nFootprints += 1
-                nChildren += len(result.children)
-            else:
+                nChildren += len(footprints) - 1
+            elif trails:
                 # All of the peaks belong to one trailed source, left as
                 # detected for the trailed source measurement.
                 footprint.getSpans().setMask(difference.mask, notDeblendedBitmask)
@@ -919,48 +711,95 @@ class DeblendDifferenceFootprintsTask(pipeBase.Task):
         self.metadata["nSkipped"] = nSkipped
         self.metadata["nTrailedDiaSources"] = nTrails
         self.log.info("Deblended %d footprints into %d additional diaSources "
-                      "(%d skipped, %d trailed sources kept together)",
+                      "(%d skipped, %d trails)",
                       nFootprints, nChildren, nSkipped, nTrails)
         return pipeBase.Struct(diaSources=diaSources)
 
-    def _findLines(self, positions):
-        """Find lines of points with the ``findTrails`` subtask.
+    def _findTrails(self, footprint, difference, sigma):
+        """Find the trails in a footprint.
+
+        The positions and alignments of the positive peaks propose lines.  The
+        line with the most peaks is fitted to the pixels of the footprint, and
+        is a trail if it describes them better than point sources do.  The
+        peaks that the trail explains are then set aside, and the search
+        continues with the others.
 
         Parameters
         ----------
-        positions : `numpy.ndarray`
-            ``(n, 2)`` array of the points' positions, as pixel coordinates
-            divided by the PSF FWHM.
+        footprint : `lsst.afw.detection.Footprint`
+            Footprint to search.
+        difference : `lsst.afw.image.ExposureF`
+            Difference image the footprint was detected on.
+        sigma : `float`
+            Width of the PSF, in pixels.
 
         Returns
         -------
-        lines : `list` [`list` [`int`]]
-            Rows of ``positions`` on each line found.  A row may appear on
-            more than one line.
+        trails : `list` [`_Trail`]
+            The trails, each with the rows of its peaks.
         """
-        catalog = lsst.afw.table.SourceCatalog(self._lineSchema)
-        for x, y in positions:
-            catalog.addNew().set(self._lineCentroidKey, lsst.geom.Point2D(x, y))
-        rows = {record.getId(): row for row, record in enumerate(catalog)}
-        trails = self.findTrails.run(catalog).trails
-        return [[rows[sourceId] for sourceId in trail["id"]] for trail in trails]
+        fwhm = sigma*gaussian_sigma_to_fwhm
+        peaks = footprint.getPeaks()
+        positions = np.array([(peak.getIx(), peak.getIy()) for peak in peaks], dtype=float)
+        values = np.array([peak.getPeakValue() for peak in peaks])
+        free = np.array([not peak[_NEGATIVE_PEAK_FLAG] for peak in peaks]) & (values > 0)
+        alignments = _measure_alignments(difference, peaks, sigma, self.config.alignmentWindow*sigma,
+                                         self.config.minAlignmentCoverage)
+        alignments[~free] = np.nan
+        pairs, angles, on_line = _find_lines(positions, alignments, self.config.trailTolerance*fwhm,
+                                             self.config.minAlignment)
+        if len(pairs) == 0:
+            return []
+        y, x = footprint.getSpans().indices()
+        x0, y0 = difference.getXY0()
+        image, mask, variance = (plane.array[y - y0, x - x0] for plane in
+                                 (difference.image, difference.mask, difference.variance))
+        good = (np.isfinite(image) & np.isfinite(variance) & (variance > 0)
+                & ((mask & difference.mask.getPlaneBitMask("NO_DATA")) == 0))
+        pixels = x[good], y[good], image[good].astype(float), variance[good].astype(float)
 
-    def _extractRecords(self, diaSources, source, result, isDeblendedKey, isNegativeKey):
-        """Write one deblended footprint per cluster back to the catalog.
+        trails = []
+        usable = np.ones(len(pairs), dtype=bool)
+        while np.any(usable):
+            best = np.argmax(np.where(usable, np.sum(on_line & free, axis=1), 0))
+            onLine = np.flatnonzero(on_line[best] & free)
+            direction = np.array([np.cos(angles[best]), np.sin(angles[best])])
+            along = positions[onLine] @ direction
+            first, last = positions[onLine[[np.argmin(along), np.argmax(along)]]]
+            # Detection smooths the image with a Gaussian of the PSF size, so
+            # the peak values of a trail are lower than its brightness.
+            trail = _fit_trail(*pixels, _Trail((first + last)/2, angles[best], np.ptp(along),
+                                               np.sqrt(2)*np.median(values[onLine])), sigma)
+            # A trail explains the peaks where it is at least half of the
+            # smoothed image. The brightness of a trail is halved at its ends,
+            # so extend it to include the peaks there.
+            smoothed = _Trail(trail.center, trail.angle, trail.length + fwhm, trail.brightness/np.sqrt(2))
+            explained = free & (smoothed.model(*positions.T, np.sqrt(2)*sigma)[0] > 0.5*values)
+            trail.peaks = np.flatnonzero(explained)
+            if (len(trail.peaks) > 1
+                    and _is_trail(*pixels, trail, positions[trail.peaks], sigma, self.config.psfError)):
+                trails.append(trail)
+                free[trail.peaks] = False
+                usable &= np.all(free[pairs], axis=1)
+            # Other pairs of the same peaks would propose this line again.
+            usable &= ~np.all(np.isin(pairs, onLine), axis=1)
+        return trails
 
-        The first cluster stays on ``source``; the rest become new records
+    def _extractRecords(self, diaSources, source, footprints, isDeblendedKey, isNegativeKey):
+        """Write deblended footprints back to the catalog.
+
+        The first footprint stays on ``source``; the rest become new records
         appended to ``diaSources``.  Every resulting record is flagged
         ``is_deblended``, and ``is_negative`` is set when all of that
         footprint's peaks are negative.  The ``merge_footprint_positive`` and
         ``merge_footprint_negative`` flags are set from the polarities of the
         peaks in each footprint.
         """
-        records = [source] + [diaSources.addNew() for _ in result.children]
-        negativePeakKey = result.parent.getPeaks().getSchema().find(_NEGATIVE_PEAK_FLAG).key
-        for record, newFootprint in zip(records, [result.parent] + result.children):
-            record.setFootprint(newFootprint)
+        records = [source] + [diaSources.addNew() for _ in footprints[1:]]
+        for record, footprint in zip(records, footprints):
+            record.setFootprint(footprint)
             record.set(isDeblendedKey, True)
-            peaks = newFootprint.getPeaks()
-            record.set(isNegativeKey, all(peak.get(negativePeakKey) for peak in peaks))
+            peaks = footprint.getPeaks()
+            record.set(isNegativeKey, all(peak[_NEGATIVE_PEAK_FLAG] for peak in peaks))
             for polarity in ("positive", "negative"):
                 record[f"merge_footprint_{polarity}"] = any(peak[f"merge_peak_{polarity}"] for peak in peaks)

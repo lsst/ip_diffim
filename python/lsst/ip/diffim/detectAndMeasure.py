@@ -274,8 +274,8 @@ class DetectAndMeasureConfig(pipeBase.PipelineTaskConfig,
     doDeblend = pexConfig.Field(
         dtype=bool,
         default=True,
-        doc="Deblend merged footprints by clustering their peaks and "
-            "extracting each cluster into its own diaSource? Only used if "
+        doc="Deblend merged footprints by extracting each trail, and each "
+            "cluster of the other peaks, into its own diaSource? Only used if "
             "``doMerge`` is set."
     )
     growFootprint = pexConfig.Field(
@@ -285,8 +285,8 @@ class DetectAndMeasureConfig(pipeBase.PipelineTaskConfig,
     )
     deblend = pexConfig.ConfigurableField(
         target=DeblendDifferenceFootprintsTask,
-        doc="Task to deblend merged footprints by clustering their peaks. "
-            "Only used if doDeblend=True."
+        doc="Task to deblend merged footprints by extracting trails and "
+            "clustering the other peaks. Only used if doDeblend=True."
     )
     measurement = pexConfig.ConfigurableField(
         target=DipoleFitTask,

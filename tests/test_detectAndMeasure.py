@@ -245,6 +245,9 @@ class DetectAndMeasureTest(DetectAndMeasureTestBase, lsst.utils.tests.TestCase):
 
         self.assertEqual(len(output.diaSources), 1)
         self.assertEqual(detectionTask.deblend.metadata["nTrailedDiaSources"], 1)
+        self.assertFalse(output.diaSources[0]["ext_trailedSources_Veres_flag"])
+        self.assertFloatsAlmostEqual(output.diaSources[0]["ext_trailedSources_Veres_length"], length,
+                                     atol=2, rtol=None)
 
     def test_measurement_noise_seed(self):
         """The noise that replaces neighboring sources during measurement
