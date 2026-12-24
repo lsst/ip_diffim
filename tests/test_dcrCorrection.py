@@ -130,7 +130,9 @@ class DcrCorrectionTestCase(lsst.utils.tests.TestCase):
                       + averageModel)
 
     def _dcrShift(self, visitInfo):
-        return calculateDcr(visitInfo, self.wcs, EFFECTIVE_WAVELENGTH, BANDWIDTH, N_SUBFILTERS)
+        """The shift of each subfilter, relative to the average source."""
+        shifts = np.array(calculateDcr(visitInfo, self.wcs, EFFECTIVE_WAVELENGTH, BANDWIDTH, N_SUBFILTERS))
+        return shifts - AVERAGE_WEIGHTS @ shifts
 
     def _smear(self, visitInfo, weights=SUBFILTER_WEIGHTS):
         """The unit-flux appearance of the source in one visit."""

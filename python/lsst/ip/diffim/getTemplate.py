@@ -1823,9 +1823,8 @@ class GetTemplateTask(pipeBase.PipelineTask):
         # The shift depends only on the observation and the coadd, so calculate
         # it once for the whole catalog.
         shiftedWavelength = effectiveWavelength - self.config.dcrWavelengthShift
-        dcrShift = [tuple(sh*self.config.dcrScale for sh in shift)
-                    for shift in calculateDcr(visitInfo, coadd.wcs, shiftedWavelength,
-                                              bandwidth, nSubfilters, bbox=coaddBBox)]
+        dcrShift = self.config.dcrScale*np.array(calculateDcr(visitInfo, coadd.wcs, shiftedWavelength,
+                                                              bandwidth, nSubfilters, bbox=coaddBBox))
         if not np.all(np.isfinite(dcrShift)):
             self.log.warning("DCR shifts are not all finite (%s); no DCR correction can be applied to"
                              " this patch. Check the filter throughput and the exposure metadata.",
@@ -1888,7 +1887,10 @@ class GetTemplateTask(pipeBase.PipelineTask):
             correction = afwImage.ImageF(fpBBox)
             correction.array -= coaddFootprint.extractImage(fill=0.).array
             unshiftedModel = footprint.extractImage(fill=0.).array
-            for shift, subFlux in zip(dcrShift, subfilterWeights - averageWeights):
+            # The model is centered on the position of a source with the average
+            # weights, so the shifts have to be relative to that source.
+            relativeShift = dcrShift - averageWeights @ dcrShift
+            for shift, subFlux in zip(relativeShift, subfilterWeights - averageWeights):
                 correction.array += subFlux*ndimage.shift(unshiftedModel, shift)
             # Last check before the correction reaches the template: a single
             # non-finite pixel in either stored model would spread over the
