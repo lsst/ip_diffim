@@ -26,7 +26,12 @@ known analytically. The round trip from that task into this one is tested in
 drp_tasks.
 """
 import unittest
+import unittest.mock
 
+from astro_metadata_translator import makeObservationInfo
+import astropy.units as u
+from astropy.coordinates import AltAz, EarthLocation, SkyCoord
+from astropy.time import Time
 import numpy as np
 from scipy import ndimage
 
@@ -157,6 +162,7 @@ class DcrCorrectionTestCase(lsst.utils.tests.TestCase):
         for subfilter in range(nSubfilters):
             schema.addField(f"subfilterWeight_{subfilter}", "F", doc="Sub-band flux fraction.")
             schema.addField(f"averageWeight_{subfilter}", "F", doc="Average sub-band flux fraction.")
+            schema.addField(f"subfilterWavelength_{subfilter}", "F", doc="Central wavelength (nm).")
         return schema
 
     def makeFootprint(self, array, spans=None, bbox=None):
@@ -169,7 +175,8 @@ class DcrCorrectionTestCase(lsst.utils.tests.TestCase):
 
     def makeCatalog(self, weights=SUBFILTER_WEIGHTS, unshifted=None, smeared=None,
                     paired=True, spans=None, coaddSpans=None, nSubfilters=N_SUBFILTERS,
-                    sourceId=7, averageWeights=AVERAGE_WEIGHTS):
+                    sourceId=7, averageWeights=AVERAGE_WEIGHTS,
+                    effectiveWavelength=EFFECTIVE_WAVELENGTH, bandwidth=BANDWIDTH):
         """A DCR correction catalog holding one source.
 
         Each source is a pair of records sharing an id: one holding the
@@ -179,6 +186,7 @@ class DcrCorrectionTestCase(lsst.utils.tests.TestCase):
         unshifted = self.unshiftedModel if unshifted is None else unshifted
         smeared = self.relativeModel if smeared is None else smeared
         catalog = afwTable.SourceCatalog(self.makeSchema(nSubfilters))
+        wavelengths = effectiveWavelength + bandwidth*((np.arange(nSubfilters) + 0.5)/nSubfilters - 0.5)
         kinds = [(False, unshifted, spans)]
         if paired:
             kinds.append((True, smeared, coaddSpans if coaddSpans is not None else spans))
@@ -190,6 +198,7 @@ class DcrCorrectionTestCase(lsst.utils.tests.TestCase):
             for subfilter, (weight, average) in enumerate(zip(weights, averageWeights)):
                 record[f"subfilterWeight_{subfilter}"] = weight
                 record[f"averageWeight_{subfilter}"] = average
+                record[f"subfilterWavelength_{subfilter}"] = wavelengths[subfilter]
             record.setFootprint(self.makeFootprint(array, spans=recordSpans))
         return catalog
 
@@ -206,7 +215,7 @@ class DcrCorrectionTestCase(lsst.utils.tests.TestCase):
         task = self.makeTask() if task is None else task
         visitInfo = self.scienceVisitInfo if visitInfo is None else visitInfo
         before = coadd.image.array.copy()
-        task.applyDcr(coadd, visitInfo, catalog, EFFECTIVE_WAVELENGTH, BANDWIDTH)
+        task.applyDcr(coadd, visitInfo, catalog)
         return before, coadd.image.array
 
     def matchedFilterResidual(self, image):
@@ -278,6 +287,13 @@ class DcrCorrectionTestCase(lsst.utils.tests.TestCase):
         self.assertUncorrected(before, none)
         _, half = self.applyDcr(self.makeCatalog(), task=self.makeTask(dcrModelScale=0.5))
         self.assertFloatsAlmostEqual(half, before + 0.5*(full - before), atol=1e-5)
+
+    def testCatalogWavelengths(self):
+        """The shifts are calculated for the subfilters of the catalog."""
+        before, narrow = self.applyDcr(self.makeCatalog(bandwidth=BANDWIDTH/2))
+        _, scaled = self.applyDcr(self.makeCatalog(), task=self.makeTask(dcrScale=0.5))
+        self.assertGreater(np.abs(narrow - before).max(), 1.)
+        self.assertFloatsAlmostEqual(narrow, scaled, atol=0.1*np.abs(narrow - before).max())
 
     def testDcrScaleZeroIsIdentity(self):
         """With no shift applied, the correction cancels exactly."""
@@ -378,12 +394,12 @@ class DcrCorrectionTestCase(lsst.utils.tests.TestCase):
                 self.assertSkipped(self.makeCatalog(**kwargs), "was not finite")
 
     def testNonFiniteWavelength(self):
-        """Filter parameters that give non-finite shifts stop the correction."""
+        """Wavelengths that give non-finite shifts stop the correction."""
         coadd = self.makeCoadd()
         before = coadd.image.array.copy()
         with self.assertLogs("lsst.getTemplate", level="WARNING") as logs:
-            self.makeTask().applyDcr(coadd, self.scienceVisitInfo, self.makeCatalog(),
-                                     np.nan, BANDWIDTH)
+            self.makeTask().applyDcr(coadd, self.scienceVisitInfo,
+                                     self.makeCatalog(effectiveWavelength=np.nan))
         self.assertUncorrected(before, coadd.image.array)
         self.assertTrue(any("DCR shifts are not all finite" in message for message in logs.output))
 
@@ -414,7 +430,7 @@ class DcrCorrectionTestCase(lsst.utils.tests.TestCase):
             self.makeTask()._getNumSubfilters(catalog)
 
     def testMissingWeightField(self):
-        """A catalog missing one of its weight columns is an error."""
+        """A catalog missing any of the columns of a subfilter is an error."""
         catalog = self.makeCatalog(weights=SUBFILTER_WEIGHTS[:2], nSubfilters=2)
         for record in catalog:
             record["numSubfilters"] = N_SUBFILTERS
@@ -438,24 +454,64 @@ class DcrCorrectionInterfaceTestCase(lsst.utils.tests.TestCase):
         connections = config.connections.ConnectionsClass(config=config)
         self.assertEqual(set(connections.inputs),
                          {"detector", "wcs", "skyMap", "coaddExposures",
-                          "visitInfo", "throughput", "dcrCorrectionCatalogs"})
+                          "visitInfo", "dcrCorrectionCatalogs"})
+        # A template can still be made if no patch has a catalog.
+        self.assertEqual(connections.dcrCorrectionCatalogs.minimum, 0)
 
-    def testRunRequiresFilterParameters(self):
-        """Asking for a correction without the values needed to calculate the
+    def testConnectionsDcrFuture(self):
+        """The future image format supplies the metadata in another form."""
+        config = GetTemplateConfig()
+        config.useDcrCorrection = True
+        config.output_image_type = "future"
+        connections = config.connections.ConnectionsClass(config=config)
+        self.assertEqual(set(connections.inputs),
+                         {"detector", "wcs", "skyMap", "coaddExposures",
+                          "obs_info", "dcrCorrectionCatalogs"})
+
+    def testRunQuantumFuture(self):
+        """The VisitInfo is made from the metadata of the future format."""
+        location = EarthLocation(lat=-30.244633*u.degree, lon=-70.749417*u.degree, height=2663.*u.m)
+        time = Time(60000., format="mjd", scale="tai")
+        altaz = SkyCoord(alt=50.*u.degree, az=120.*u.degree, frame=AltAz(obstime=time, location=location))
+        obsInfo = makeObservationInfo(location=location, datetime_begin=time, datetime_end=time,
+                                      altaz_begin=altaz, tracking_radec=altaz.icrs,
+                                      temperature=11.5*u.deg_C, pressure=73892.*u.pascal,
+                                      relative_humidity=20.)
+        config = GetTemplateConfig()
+        config.useDcrCorrection = True
+        config.output_image_type = "future"
+        task = GetTemplateTask(config=config)
+        butlerQC = unittest.mock.MagicMock()
+        butlerQC.get.return_value = {"detector": unittest.mock.MagicMock(), "wcs": None, "skyMap": None,
+                                     "coaddExposures": [], "obs_info": obsInfo,
+                                     "dcrCorrectionCatalogs": []}
+        # Only the inputs that are passed to `run` are of interest.
+        with unittest.mock.patch.object(task, "getExposures"), \
+                unittest.mock.patch.object(task, "run", side_effect=StopIteration) as run:
+            with self.assertRaises(StopIteration):
+                task.runQuantum(butlerQC, None, unittest.mock.MagicMock())
+        visitInfo = run.call_args.kwargs["visitInfo"]
+        self.assertFloatsAlmostEqual(visitInfo.boresightAzAlt.getLatitude().asDegrees(), 50., rtol=1e-6)
+        self.assertFloatsAlmostEqual(visitInfo.weather.getAirPressure(), 73892., rtol=1e-6)
+
+    def testCatalogNameWithFakes(self):
+        """The catalog has the name that CalculateDcrCorrectionTask writes."""
+        config = GetTemplateConfig()
+        config.useDcrCorrection = True
+        config.connections.fakesType = "fakes_"
+        connections = config.connections.ConnectionsClass(config=config)
+        self.assertEqual(connections.dcrCorrectionCatalogs.name, "fakes_dcr_correction_catalog")
+
+    def testRunRequiresVisitInfo(self):
+        """Asking for a correction without the metadata needed to calculate the
         DCR is an error, rather than a correction quietly not applied.
         """
         config = GetTemplateConfig()
         config.useDcrCorrection = True
         task = GetTemplateTask(config=config)
-        supplied = {"dcrCorrectionHandles": {0: []}}
-        for name, value in (("visitInfo", makeVisitInfo(45., 100.)),
-                            ("effectiveWavelength", EFFECTIVE_WAVELENGTH),
-                            ("bandwidth", BANDWIDTH)):
-            with self.subTest(missing=name):
-                with self.assertRaises(ValueError):
-                    task.run(coaddExposureHandles={}, bbox=geom.Box2I(), wcs=None, dataIds={},
-                             physical_filter="g", **supplied)
-            supplied[name] = value
+        with self.assertRaises(ValueError):
+            task.run(coaddExposureHandles={}, bbox=geom.Box2I(), wcs=None, dataIds={},
+                     physical_filter="g", dcrCorrectionHandles={0: []})
 
 
 def setup_module(module):

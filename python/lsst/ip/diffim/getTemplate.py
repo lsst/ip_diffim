@@ -52,8 +52,9 @@ from lsst.images import (
     get_legacy_optional_mask_planes,
     get_legacy_template_mask_planes,
 )
+from lsst.obs.base import MakeRawVisitInfoViaObsInfo
 from lsst.skymap import BaseSkyMap
-from lsst.ip.diffim.dcrModel import calculateDcr, fitThroughput
+from lsst.ip.diffim.dcrModel import calculateDcr
 from lsst.ip.diffim.utils import (
     checkTemplateIsSufficient,
     evaluateMeanPsfFwhm,
@@ -274,25 +275,23 @@ class GetTemplateConnections(
     )
     visitInfo = pipeBase.connectionTypes.Input(
         doc="VisitInfo of the exposure that we will construct the template for."
-        " Used to determine the observing conditions for DCR.",
+        " Used to determine the observing conditions for DCR. With"
+        " output_image_type='future', obs_info is used instead.",
         name="{fakesType}calexp.visitInfo",
         storageClass="VisitInfo",
         dimensions=("instrument", "visit", "detector"),
     )
-    throughput = pipeBase.connectionTypes.Input(
-        doc="Bandpass of the filter used for the observation.",
-        name="standard_passband",
-        storageClass="ArrowAstropy",
-        dimensions=("band", "instrument"),
-    )
     dcrCorrectionCatalogs = pipeBase.connectionTypes.Input(
-        doc="Catalog of sub-band fluxes and footprints for moderately bright sources.",
+        doc="Catalog of sub-band fluxes and footprints for moderately bright sources."
+        " These have to be made from the same coadds as coaddExposures."
+        " Patches that do not have one are used without a DCR correction.",
         storageClass="SourceCatalog",
         dimensions=("tract", "patch", "skymap", "band"),
-        name="dcr_correction_catalog",
+        name="{fakesType}dcr_correction_catalog",
         multiple=True,
         deferLoad=True,
         deferGraphConstraint=True,
+        minimum=0,
     )
 
     template = pipeBase.connectionTypes.Output(
@@ -317,9 +316,9 @@ class GetTemplateConnections(
             del self.obs_info
 
         if not config.useDcrCorrection:
-            self.inputs.remove("visitInfo")
-            self.inputs.remove("dcrCorrectionCatalogs")
-            self.inputs.remove("throughput")
+            del self.dcrCorrectionCatalogs
+        if not config.useDcrCorrection or config.output_image_type == "future":
+            del self.visitInfo
 
 
 class GetTemplateConfig(
@@ -586,17 +585,10 @@ class GetTemplateTask(pipeBase.PipelineTask):
         obsInfo = inputs.pop("obs_info", None)
         coaddExposures = inputs.pop("coaddExposures")
         skymap = inputs.pop("skyMap")
-        if self.config.useDcrCorrection:
-            visitInfo = inputs.pop("visitInfo")
-            dcrCorrectionCatalogs = inputs.pop("dcrCorrectionCatalogs")
-            throughput = fitThroughput(inputs.pop("throughput"))
-            effectiveWavelength = throughput.effectiveWavelength
-            bandwidth = throughput.bandwidth
-        else:
-            visitInfo = None
-            dcrCorrectionCatalogs = None
-            effectiveWavelength = None
-            bandwidth = None
+        visitInfo = inputs.pop("visitInfo", None)
+        dcrCorrectionCatalogs = inputs.pop("dcrCorrectionCatalogs", None)
+        if self.config.useDcrCorrection and visitInfo is None:
+            visitInfo = MakeRawVisitInfoViaObsInfo.observationInfo2visitInfo(obsInfo)
 
         # This should not happen with a properly configured execution context.
         assert not inputs, "runQuantum got more inputs than expected"
@@ -613,8 +605,6 @@ class GetTemplateTask(pipeBase.PipelineTask):
             instrument=butlerQC.quantum.dataId["instrument"],
             visitInfo=visitInfo,
             dcrCorrectionHandles=results.dcrCorrectionCatalogs,
-            effectiveWavelength=effectiveWavelength,
-            bandwidth=bandwidth,
         )
         if self.config.output_image_type == "future":
             dataId = butlerQC.quantum.dataId
@@ -729,8 +719,7 @@ class GetTemplateTask(pipeBase.PipelineTask):
                                  " the template plane map does not include it.", name, nSet)
                 mask.array &= ~bitmask
 
-    def getExposures(self, coaddExposureHandles, bbox, skymap, wcs, dcrCorrectionCatalogHandles):
-
+    def getExposures(self, coaddExposureHandles, bbox, skymap, wcs, dcrCorrectionCatalogHandles=None):
         """Return a data structure containing the coadds that overlap the
         specified bbox projected onto the sky, and a corresponding data
         structure of their dataIds.
@@ -755,6 +744,11 @@ class GetTemplateTask(pipeBase.PipelineTask):
             Geometry of the tracts and patches the coadds are defined on.
         wcs : `lsst.afw.geom.SkyWcs`
             Template WCS onto which the coadds will be resampled.
+        dcrCorrectionCatalogHandles : `iterable` \
+                [`lsst.daf.butler.DeferredDatasetHandle` of \
+                 `lsst.afw.table.SourceCatalog`], optional
+            Dataset handles to the DCR correction catalogs of any of the
+            patches. Only used if ``config.useDcrCorrection`` is set.
 
         Returns
         -------
@@ -770,6 +764,12 @@ class GetTemplateTask(pipeBase.PipelineTask):
                Dict of data IDs of the coadd exposures that overlap the
                projected bbox, indexed on tract id
                (`dict` [`int`, `list [`lsst.daf.butler.DataCoordinate`] ]).
+           ``dcrCorrectionCatalogs``
+               Dict of the DCR correction catalogs of the same coadds, in the
+               same order, with `None` for each coadd that does not have one
+               (`dict` [`int`, `list` [`lsst.daf.butler.DeferredDatasetHandle` of
+                                       `lsst.afw.table.SourceCatalog`] ]).
+               `None` if the DCR correction is turned off.
 
         Raises
         ------
@@ -793,7 +793,7 @@ class GetTemplateTask(pipeBase.PipelineTask):
             # per tract will have the same order as the coadds and dataIds
             dcrCorrectionCatalogs = collections.defaultdict(list)
             dcrCorrectionTempRefs = collections.defaultdict(dict)
-            for dcrRef in dcrCorrectionCatalogHandles:
+            for dcrRef in dcrCorrectionCatalogHandles or ():
                 dataId = dcrRef.dataId
                 dcrCorrectionTempRefs[dataId["tract"]][dataId["patch"]] = dcrRef
         else:
@@ -842,7 +842,7 @@ class GetTemplateTask(pipeBase.PipelineTask):
 
     @timeMethod
     def run(self, *, coaddExposureHandles, bbox, wcs, dataIds, physical_filter, visit=None, instrument=None,
-            visitInfo=None, dcrCorrectionHandles=None, effectiveWavelength=None, bandwidth=None):
+            visitInfo=None, dcrCorrectionHandles=None):
         """Warp coadds from multiple tracts and patches to form a template to
         subtract from a science image.
 
@@ -890,12 +890,6 @@ class GetTemplateTask(pipeBase.PipelineTask):
                 [`lsst.daf.butler.DeferredDatasetHandle`]], optional
             DCR correction catalogs of each patch, indexed on tract id and in the
             same order as ``coaddExposureHandles``.
-        effectiveWavelength : `float`, optional
-            Effective wavelength of the filter, in nm. Required if
-            ``dcrCorrectionHandles`` is supplied.
-        bandwidth : `float`, optional
-            Bandwidth of the filter, in nm. Required if
-            ``dcrCorrectionHandles`` is supplied.
 
         Returns
         -------
@@ -927,13 +921,10 @@ class GetTemplateTask(pipeBase.PipelineTask):
             instrument and no coadd records the plate scale of its input
             images, so the template variance cannot be corrected.
         ValueError
-            If ``dcrCorrectionHandles`` is supplied without the filter
-            parameters needed to calculate DCR.
+            If ``dcrCorrectionHandles`` is supplied without ``visitInfo``.
         """
-        if dcrCorrectionHandles is not None and (visitInfo is None or effectiveWavelength is None
-                                                 or bandwidth is None):
-            raise ValueError("`visitInfo`, `effectiveWavelength` and `bandwidth` must all be supplied "
-                             "in order to apply a DCR correction.")
+        if dcrCorrectionHandles is not None and visitInfo is None:
+            raise ValueError("`visitInfo` must be supplied in order to apply a DCR correction.")
         band, photoCalib, templateInstrument = self._checkInputs(dataIds, coaddExposureHandles, instrument)
 
         scienceBBox = bbox
@@ -951,7 +942,7 @@ class GetTemplateTask(pipeBase.PipelineTask):
                                          if dcrCorrectionHandles is not None else None)
             maskedImages, catalog, totalBox, coaddInputs = self._makeExposureCatalog(
                 coaddExposureHandles[tract], dataIds[tract], templateInstrument, visitInfo,
-                dcrCorrectionHandlesTract, effectiveWavelength, bandwidth,
+                dcrCorrectionHandlesTract,
             )
             if len(catalog) == 0:
                 # Every coadd in this tract was dropped for its instrument.
@@ -1534,8 +1525,7 @@ class GetTemplateTask(pipeBase.PipelineTask):
         return label or _UNKNOWN_INSTRUMENT
 
     def _makeExposureCatalog(self, exposureRefs, dataIds, instrument=_UNKNOWN_INSTRUMENT,
-                             visitInfo=None, dcrCorrectionRefs=None,
-                             effectiveWavelength=None, bandwidth=None):
+                             visitInfo=None, dcrCorrectionRefs=None):
         """Make an exposure catalog for one tract.
 
         Parameters
@@ -1559,10 +1549,6 @@ class GetTemplateTask(pipeBase.PipelineTask):
             patch, in the same order as ``exposureRefs``. Entries may be `None`
             for patches that have no DCR correction catalog, which are then
             used without a DCR correction.
-        effectiveWavelength : `float`, optional
-            Effective wavelength of the filter, in nm.
-        bandwidth : `float`, optional
-            Bandwidth of the filter, in nm.
 
         Returns
         -------
@@ -1607,8 +1593,7 @@ class GetTemplateTask(pipeBase.PipelineTask):
             if dcrCatalog is None:
                 images[dataId] = coadd.maskedImage
             else:
-                images[dataId] = self.applyDcr(coadd, visitInfo, dcrCatalog,
-                                               effectiveWavelength, bandwidth).maskedImage
+                images[dataId] = self.applyDcr(coadd, visitInfo, dcrCatalog).maskedImage
             bbox = coadd.getBBox()
             totalBox = totalBox.expandedTo(bbox)
             record = catalog.addNew()
@@ -1776,7 +1761,7 @@ class GetTemplateTask(pipeBase.PipelineTask):
         self.log.info("Approximated the template PSF with a Gaussian of sigma %.3f pixels.", sigma)
         return afwDetection.GaussianPsf(size, size, sigma)
 
-    def applyDcr(self, coadd, visitInfo, dcrCatalog, effectiveWavelength, bandwidth):
+    def applyDcr(self, coadd, visitInfo, dcrCatalog):
         """Replace the DCR of the coadd with the DCR of the science visit, for
         each source in a DCR correction catalog.
 
@@ -1806,10 +1791,6 @@ class GetTemplateTask(pipeBase.PipelineTask):
             with ``isCoaddModel`` set, whose footprint is the DCR-smeared model
             of the source in the coadd minus that of the average source, and one
             without, whose footprint is the un-shifted model.
-        effectiveWavelength : `float`
-            Effective wavelength of the filter, in nm.
-        bandwidth : `float`
-            Bandwidth of the filter, in nm.
 
         Returns
         -------
@@ -1821,13 +1802,17 @@ class GetTemplateTask(pipeBase.PipelineTask):
         coaddBBox = coadd.getBBox()
         nSubfilters = self._getNumSubfilters(dcrCatalog)
         # The shift depends only on the observation and the coadd, so calculate
-        # it once for the whole catalog.
-        shiftedWavelength = effectiveWavelength - self.config.dcrWavelengthShift
+        # it once for the whole catalog. Use the subfilters that the catalog was
+        # made with, which are evenly spaced and cover the whole band.
+        wavelengths = [dcrCatalog[0][f"subfilterWavelength_{subfilter}"] for subfilter in range(nSubfilters)]
+        bandwidth = nSubfilters*(wavelengths[1] - wavelengths[0])
+        shiftedWavelength = np.mean(wavelengths) - self.config.dcrWavelengthShift
         dcrShift = self.config.dcrScale*np.array(calculateDcr(visitInfo, coadd.wcs, shiftedWavelength,
                                                               bandwidth, nSubfilters, bbox=coaddBBox))
         if not np.all(np.isfinite(dcrShift)):
             self.log.warning("DCR shifts are not all finite (%s); no DCR correction can be applied to"
-                             " this patch. Check the filter throughput and the exposure metadata.",
+                             " this patch. Check the wavelengths in the DCR correction catalog and the"
+                             " exposure metadata.",
                              dcrShift)
             return coadd
 
@@ -1943,7 +1928,7 @@ class GetTemplateTask(pipeBase.PipelineTask):
         ------
         RuntimeError
             If the records do not all use the same number of subfilters, or if
-            the catalog is missing any of the corresponding weight fields.
+            the catalog is missing any of the corresponding fields.
         """
         nSubfilters = {int(record['numSubfilters']) for record in dcrCatalog}
         if len(nSubfilters) > 1:
@@ -1953,9 +1938,9 @@ class GetTemplateTask(pipeBase.PipelineTask):
 
         names = dcrCatalog.schema.getNames()
         missing = [f"{name}_{subfilter}" for subfilter in range(nSubfilters)
-                   for name in ("subfilterWeight", "averageWeight")
+                   for name in ("subfilterWeight", "averageWeight", "subfilterWavelength")
                    if f"{name}_{subfilter}" not in names]
         if missing:
             raise RuntimeError(f"DCR correction catalog has numSubfilters={nSubfilters}, but is "
-                               f"missing the weight fields {missing}.")
+                               f"missing the fields {missing}.")
         return nSubfilters
