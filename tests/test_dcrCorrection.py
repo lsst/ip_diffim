@@ -195,6 +195,7 @@ class DcrCorrectionTestCase(lsst.utils.tests.TestCase):
                 record[f"averageWeight_{subfilter}"] = average
                 record[f"subfilterWavelength_{subfilter}"] = wavelengths[subfilter]
             record.setFootprint(self.makeFootprint(array, spans=recordSpans))
+            record.setCoord(self.wcs.pixelToSky(self.center))
         return catalog
 
     def makeTask(self, **configOverrides):
@@ -336,6 +337,41 @@ class DcrCorrectionTestCase(lsst.utils.tests.TestCase):
         corner = geom.Box2I(geom.Point2I(0, 0), geom.Extent2I(10, 10))
         before, after = self.applyDcr(self.makeCatalog(), coadd=self.makeCoadd(bbox=corner))
         self.assertUncorrected(before, after)
+
+    def testDifferentSizes(self):
+        """Models of different sizes can be mixed in one catalog."""
+        catalog = self.makeCatalog(sourceId=1)
+        small = SpanSet(geom.Box2I.makeCenteredBox(self.center, geom.Extent2I(25, 31)))
+        catalog.extend(self.makeCatalog(sourceId=2, spans=small), deep=True)
+        before, both = self.applyDcr(catalog)
+        _, first = self.applyDcr(self.makeCatalog())
+        _, second = self.applyDcr(self.makeCatalog(spans=small))
+        self.assertFloatsAlmostEqual(both - before, first + second - 2*before, atol=1e-3)
+
+    def testSourceOffTemplate(self):
+        """Only the sources that reach the template are corrected."""
+        catalog = self.makeCatalog()
+        # A template that is rotated from the coadd, to check that positions
+        # are compared in the pixels of the template.
+        angle = np.deg2rad(30.)
+        rotation = np.array([[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]])
+        wcs = makeSkyWcs(geom.Point2D(500, 700), geom.SpherePoint(0*degrees, 0*degrees),
+                         PIXEL_SCALE/3600*rotation)
+        for offset, corrected in ((0, True), (60, True), (100, False), (1000, False)):
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                with self.subTest(offset=offset, direction=(dx, dy)):
+                    box = geom.Box2I.makeCenteredBox(geom.Point2D(500 + offset*dx, 700 + offset*dy),
+                                                     geom.Extent2I(101, 101))
+                    coadd = self.makeCoadd()
+                    before = coadd.image.array.copy()
+                    self.makeTask().applyDcr(coadd, self.scienceVisitInfo, catalog, box, wcs)
+                    self.assertEqual(np.array_equal(before, coadd.image.array), not corrected)
+        # A source with no coordinates might be on the template.
+        for record in catalog:
+            record.setCoord(geom.SpherePoint(np.nan, np.nan, degrees))
+        before = coadd.image.array.copy()
+        self.makeTask().applyDcr(coadd, self.scienceVisitInfo, catalog, box, wcs)
+        self.assertFalse(np.array_equal(before, coadd.image.array))
 
     # -----------------------------------------------------------------
     # Malformed input

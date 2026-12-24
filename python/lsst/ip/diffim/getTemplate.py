@@ -941,7 +941,7 @@ class GetTemplateTask(pipeBase.PipelineTask):
                                          if dcrCorrectionHandles is not None else None)
             maskedImages, catalog, totalBox, coaddInputs = self._makeExposureCatalog(
                 coaddExposureHandles[tract], dataIds[tract], templateInstrument, visitInfo,
-                dcrCorrectionHandlesTract,
+                dcrCorrectionHandlesTract, bbox, wcs,
             )
             if len(catalog) == 0:
                 # Every coadd in this tract was dropped for its instrument.
@@ -1524,7 +1524,7 @@ class GetTemplateTask(pipeBase.PipelineTask):
         return label or _UNKNOWN_INSTRUMENT
 
     def _makeExposureCatalog(self, exposureRefs, dataIds, instrument=_UNKNOWN_INSTRUMENT,
-                             visitInfo=None, dcrCorrectionRefs=None):
+                             visitInfo=None, dcrCorrectionRefs=None, templateBBox=None, templateWcs=None):
         """Make an exposure catalog for one tract.
 
         Parameters
@@ -1548,6 +1548,11 @@ class GetTemplateTask(pipeBase.PipelineTask):
             patch, in the same order as ``exposureRefs``. Entries may be `None`
             for patches that have no DCR correction catalog, which are then
             used without a DCR correction.
+        templateBBox : `lsst.geom.Box2I`, optional
+            Bounding box of the template. If supplied, the DCR of sources that
+            do not reach it is left uncorrected.
+        templateWcs : `lsst.afw.geom.SkyWcs`, optional
+            WCS of the template. Required if ``templateBBox`` is supplied.
 
         Returns
         -------
@@ -1592,7 +1597,8 @@ class GetTemplateTask(pipeBase.PipelineTask):
             if dcrCatalog is None:
                 images[dataId] = coadd.maskedImage
             else:
-                images[dataId] = self.applyDcr(coadd, visitInfo, dcrCatalog).maskedImage
+                images[dataId] = self.applyDcr(coadd, visitInfo, dcrCatalog,
+                                               templateBBox, templateWcs).maskedImage
             bbox = coadd.getBBox()
             totalBox = totalBox.expandedTo(bbox)
             record = catalog.addNew()
@@ -1760,7 +1766,7 @@ class GetTemplateTask(pipeBase.PipelineTask):
         self.log.info("Approximated the template PSF with a Gaussian of sigma %.3f pixels.", sigma)
         return afwDetection.GaussianPsf(size, size, sigma)
 
-    def applyDcr(self, coadd, visitInfo, dcrCatalog):
+    def applyDcr(self, coadd, visitInfo, dcrCatalog, templateBBox=None, templateWcs=None):
         """Replace the DCR of the coadd with the DCR of the science visit, for
         each source in a DCR correction catalog.
 
@@ -1791,6 +1797,11 @@ class GetTemplateTask(pipeBase.PipelineTask):
             with ``isCoaddModel`` set, whose footprint is the DCR-smeared model
             of the source in the coadd minus that of the average source, and one
             without, whose footprint is the model of the average source.
+        templateBBox : `lsst.geom.Box2I`, optional
+            Bounding box of the template that the coadd will be warped to. If
+            supplied, sources that do not reach it are skipped.
+        templateWcs : `lsst.afw.geom.SkyWcs`, optional
+            WCS of the template. Required if ``templateBBox`` is supplied.
 
         Returns
         -------
@@ -1819,7 +1830,11 @@ class GetTemplateTask(pipeBase.PipelineTask):
         # The average source is the same for the whole catalog.
         averageWeights = np.array([dcrCatalog[0][f"averageWeight_{subfilter}"]
                                    for subfilter in range(nSubfilters)])
-        transfers = {}
+
+        if templateBBox is None:
+            distances = np.zeros(len(dcrCatalog))
+        else:
+            distances = self._calculateDistances(dcrCatalog, templateBBox, templateWcs)
 
         # Each source has a second record holding the model of the source as it
         # appears in the coadd, which is what has to be subtracted.
@@ -1831,8 +1846,16 @@ class GetTemplateTask(pipeBase.PipelineTask):
         worstDeviation = 0.
         nUnpaired = 0
         nNotFinite = 0
-        for dcrRecord in dcrCatalog:
+        # Weights and models of the sources to correct, indexed on the shape of
+        # their models so that those with the same shape are shifted together.
+        sources = collections.defaultdict(list)
+        for dcrRecord, distance in zip(dcrCatalog, distances):
             if dcrRecord['isCoaddModel']:
+                continue
+            footprint = dcrRecord.getFootprint()
+            fpBBox = footprint.getBBox()
+            # Allow for the footprint being rotated in the template.
+            if distance > max(fpBBox.getDimensions()):
                 continue
             subfilterWeights = np.array([dcrRecord[f'subfilterWeight_{subfilter}']
                                          for subfilter in range(nSubfilters)])
@@ -1853,41 +1876,41 @@ class GetTemplateTask(pipeBase.PipelineTask):
                     worstDeviation = rank
                     worstWeightSum = weightSums[np.argmax(np.abs(weightSums - 1))]
                 continue
-            footprint = dcrRecord.getFootprint()
-            fpBBox = footprint.getBBox()
             coaddFootprint = coaddModels.get(dcrRecord.getId())
             if coaddFootprint is None or coaddFootprint.getBBox() != fpBBox:
                 nUnpaired += 1
                 continue
-            # The footprints were not necessarily measured on this coadd, so
-            # they may extend past its edge. Only correct the pixels we have;
-            # the rest of the source is handled by the neighboring patch.
-            bbox = fpBBox.clippedTo(coaddBBox)
-            if bbox.isEmpty():
+            if not fpBBox.overlaps(coaddBBox):
                 self.log.debug("DCR correction footprint %s does not overlap the coadd; skipping.",
                                dcrRecord.getId())
                 continue
             # ``fill`` must be set: it defaults to NaN, which would poison
             # every pixel of the bbox that is outside the footprint.
-            # Build the whole correction on the footprint's own bbox and clip
-            # once at the end, so that flux moving in from beyond the coadd edge
-            # is not lost.
-            correction = afwImage.ImageF(fpBBox)
-            unshiftedModel = footprint.extractImage(fill=0.).array
-            shape = unshiftedModel.shape
-            if shape not in transfers:
-                transfers[shape] = calculateDcrTransfer(dcrShift, averageWeights, shape)
-            transform = np.fft.rfft2(unshiftedModel)*np.tensordot(subfilterWeights, transfers[shape], axes=1)
-            correction.array[:] = np.fft.irfft2(transform, s=shape)
-            correction.array -= coaddFootprint.extractImage(fill=0.).array
-            # Last check before the correction reaches the template: a single
-            # non-finite pixel in either stored model would spread over the
-            # whole footprint when it is shifted, and would then be averaged
-            # into the template with full weight by `_merge`.
-            if not np.all(np.isfinite(correction.array)):
-                nNotFinite += 1
-                continue
-            coadd[bbox].image.array += self.config.dcrModelScale*correction[bbox].array
+            averageModel = footprint.extractImage(fill=0.).array
+            smearedModel = coaddFootprint.extractImage(fill=0.).array
+            sources[averageModel.shape].append((subfilterWeights, fpBBox, averageModel, smearedModel))
+
+        for shape, group in sources.items():
+            weights, bboxes, averageModels, smearedModels = zip(*group)
+            transfer = calculateDcrTransfer(dcrShift, averageWeights, shape)
+            transforms = np.fft.rfft2(averageModels)*np.tensordot(weights, transfer, axes=1)
+            corrections = np.fft.irfft2(transforms, s=shape) - smearedModels
+            for fpBBox, correction in zip(bboxes, corrections):
+                # Last check before the correction reaches the template: a
+                # single non-finite pixel in either stored model would spread
+                # over the whole footprint when it is shifted, and would then
+                # be averaged into the template with full weight by `_merge`.
+                if not np.all(np.isfinite(correction)):
+                    nNotFinite += 1
+                    continue
+                image = afwImage.ImageF(fpBBox)
+                image.array[:] = self.config.dcrModelScale*correction
+                # The footprints were not necessarily measured on this coadd,
+                # so they may extend past its edge. Only correct the pixels we
+                # have; the rest of the source is handled by the neighboring
+                # patch.
+                bbox = fpBBox.clippedTo(coaddBBox)
+                coadd.image[bbox] += image[bbox]
 
         if nNotFinite:
             self.log.warning(
@@ -1911,6 +1934,31 @@ class GetTemplateTask(pipeBase.PipelineTask):
                 worstWeightSum,
             )
         return coadd
+
+    @staticmethod
+    def _calculateDistances(catalog, bbox, wcs):
+        """Calculate how far outside of an image each source is.
+
+        Parameters
+        ----------
+        catalog : `lsst.afw.table.SourceCatalog`
+            Catalog of sources, with sky coordinates.
+        bbox : `lsst.geom.Box2I`
+            Bounding box of the image.
+        wcs : `lsst.afw.geom.SkyWcs`
+            WCS of the image.
+
+        Returns
+        -------
+        distances : `numpy.ndarray`
+            Distance of each source from the bounding box along the axis it is
+            furthest outside on, in pixels. This is zero for sources inside,
+            and for sources whose position is not known.
+        """
+        x, y = wcs.skyToPixelArray(np.array([record.getRa().asRadians() for record in catalog]),
+                                   np.array([record.getDec().asRadians() for record in catalog]))
+        return np.nanmax([np.zeros(len(catalog)), bbox.getMinX() - x, x - bbox.getMaxX(),
+                          bbox.getMinY() - y, y - bbox.getMaxY()], axis=0)
 
     @staticmethod
     def _getNumSubfilters(dcrCatalog):

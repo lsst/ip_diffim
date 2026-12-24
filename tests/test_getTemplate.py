@@ -30,6 +30,7 @@ import astshim
 import numpy as np
 
 import lsst.afw.cameraGeom.testUtils
+import lsst.afw.coord
 import lsst.afw.detection
 import lsst.afw.geom
 import lsst.afw.image
@@ -328,6 +329,82 @@ class GetTemplateTaskTestCase(lsst.utils.tests.TestCase):
         # All 4 patches from two tracts are included in this template.
         self._checkMetadata(result.template, task.config, box, self.exposure.wcs, 6)
         self._checkPixels(result.template, task.config, box)
+
+    def _makeDcrHandles(self, tract, size=35, sigma=2.):
+        """Make a DCR correction catalog for each patch, with every source of
+        the test exposure in it.
+        """
+        schema = lsst.afw.table.SourceTable.makeMinimalSchema()
+        schema.addField("numSubfilters", "F", doc="Number of DCR subfilters.")
+        schema.addField("isCoaddModel", "Flag", doc="Is this the model of the source in the coadd?")
+        columns = {"subfilterWeight": (0.5, 0.3, 0.2), "averageWeight": (0.3, 0.3, 0.4),
+                   "subfilterWavelength": (430., 480., 530.)}
+        for name, subfilter in itertools.product(columns, range(3)):
+            schema.addField(f"{name}_{subfilter}", "F", doc="Property of the subfilter.")
+        handles = []
+        for patch in self.patches[tract]:
+            catalog = lsst.afw.table.SourceCatalog(schema)
+            coadd = patch.get()
+            for index, (x, y) in enumerate(itertools.product(np.arange(0, 500, 100), repeat=2)):
+                coord = self.exposure.wcs.pixelToSky(lsst.geom.Point2D(x, y))
+                center = coadd.wcs.skyToPixel(coord)
+                box = lsst.geom.Box2I.makeCenteredBox(center, lsst.geom.Extent2I(size, size))
+                if not box.overlaps(coadd.getBBox()):
+                    continue
+                model = lsst.afw.image.MaskedImageF(box)
+                yy, xx = np.mgrid[box.getBeginY():box.getEndY(), box.getBeginX():box.getEndX()]
+                model.image.array[:] = 1e3*np.exp(-((xx - center.getX())**2 + (yy - center.getY())**2)
+                                                  / (2*sigma**2))
+                footprint = lsst.afw.detection.Footprint(lsst.afw.geom.SpanSet(box))
+                for isCoaddModel in (False, True):
+                    record = catalog.addNew()
+                    record.setId(index)
+                    record.setCoord(coord)
+                    record["isCoaddModel"] = isCoaddModel
+                    record["numSubfilters"] = 3
+                    for name, values in columns.items():
+                        for subfilter, value in enumerate(values):
+                            record[f"{name}_{subfilter}"] = value
+                    if isCoaddModel:
+                        model.image.array[:] = 0.
+                    record.setFootprint(lsst.afw.detection.HeavyFootprintF(footprint, model))
+            handles.append(pipeBase.InMemoryDatasetHandle(catalog, storageClass="SourceCatalog", copy=True))
+        return handles
+
+    def testRunDcrCorrection(self):
+        """Test that the DCR correction reaches the template, and that it does
+        not matter that sources that are not on the template are skipped.
+        """
+        box = lsst.geom.Box2I(lsst.geom.Point2I(0, 0), lsst.geom.Point2I(180, 180))
+        config = self._makeConfig()
+        config.useDcrCorrection = True
+        task = lsst.ip.diffim.GetTemplateTask(config=config)
+        visitInfo = lsst.afw.image.VisitInfo(
+            boresightAzAlt=lsst.geom.SpherePoint(120, 40, lsst.geom.degrees),
+            boresightRaDec=lsst.geom.SpherePoint(0, 0, lsst.geom.degrees),
+            era=100*lsst.geom.degrees,
+            observatory=lsst.afw.coord.Observatory(-70.7*lsst.geom.degrees, -30.2*lsst.geom.degrees, 2663.),
+            weather=lsst.afw.coord.Weather(11.5, 73892., 20.),
+        )
+
+        def run(**kwargs):
+            return task.run(coaddExposureHandles={0: self.patches[0]}, bbox=box, wcs=self.exposure.wcs,
+                            dataIds={0: self.dataIds[0]}, physical_filter="a_test", **kwargs).template
+
+        handles = {0: self._makeDcrHandles(0)}
+        original = run()
+        corrected = run(visitInfo=visitInfo, dcrCorrectionHandles=handles)
+        nSources = [len(handle.get()) for handle in handles[0]]
+        with unittest.mock.patch.object(task, "_calculateDistances", lambda cat, *args: np.zeros(len(cat))):
+            withAll = run(visitInfo=visitInfo, dcrCorrectionHandles=handles)
+        self.assertGreater(min(nSources), 0)
+        self.assertImagesEqual(corrected.image, withAll.image)
+        difference = corrected.image.array - original.image.array
+        self.assertGreater(np.abs(difference).max(), 10.)
+        # Only pixels close to one of the sources are changed.
+        y, x = np.nonzero(np.abs(difference) > 1.)
+        distance = np.hypot((x + corrected.getX0() + 50) % 100 - 50, (y + corrected.getY0() + 50) % 100 - 50)
+        self.assertLess(distance.max(), 15.)
 
     def testRunTwoTracts(self):
         """Test a bounding box that crosses tract boundaries.
