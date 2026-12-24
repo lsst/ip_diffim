@@ -28,7 +28,7 @@ from scipy import ndimage
 import unittest
 
 from astro_metadata_translator import makeObservationInfo
-from lsst.afw.coord import differentialRefraction
+from lsst.afw.coord import differentialRefraction, Weather
 import lsst.afw.geom as afwGeom
 import lsst.afw.image as afwImage
 import lsst.afw.math as afwMath
@@ -322,6 +322,22 @@ class DcrModelTestTask(lsst.utils.tests.TestCase):
             for refShift, dcrShift in zip(refShifts, dcrShifts):
                 self.assertFloatsAlmostEqual(refShift[1], dcrShift[1], rtol=1e-2, atol=1e-2)
                 self.assertFloatsAlmostEqual(refShift[0], dcrShift[0], rtol=1e-2, atol=1e-2)
+
+    def testDcrMissingWeather(self):
+        """Test that typical weather is used if any measurement is missing."""
+        visitInfo = self.makeDummyVisitInfo(30.*degrees, 50.*degrees)
+        wcs = self.makeDummyWcs(0.*degrees, 0.2*arcseconds, crval=visitInfo.getBoresightRaDec())
+
+        def calculateShift(*weather):
+            return np.array(calculateDcr(visitInfo.copyWith(weather=Weather(*weather)), wcs,
+                                         self.effectiveWavelength, self.bandwidth, self.dcrNumSubfilters))
+
+        expected = calculateShift(15., 73892., 40.)
+        typical = calculateShift(np.nan, np.nan, np.nan)
+        self.assertFloatsAlmostEqual(typical, expected, rtol=0.05)
+        for weather in ((np.nan, 73892., 40.), (15., np.nan, 40.), (15., 73892., np.nan), (15., 73892., 0.)):
+            with self.subTest(weather=weather):
+                self.assertFloatsEqual(calculateShift(*weather), typical)
 
     def testDcrSubfilterOrder(self):
         """Test that the bluest subfilter always has the largest DCR amplitude.

@@ -804,7 +804,19 @@ def calculateDcr(visitInfo, wcs, effectiveWavelength, bandwidth, dcrNumSubfilter
     dcrShift : `tuple` of two `float`
         The 2D shift due to DCR, in pixels.
         Uses numpy axes ordering (Y, X).
+
+    Notes
+    -----
+    Typical conditions for the elevation of the observatory are used if any of
+    the weather measurements are missing. Differences in the weather only change
+    the shift by a few percent.
     """
+    weather = visitInfo.getWeather()
+    # The refraction can't be calculated for a humidity of exactly zero, which
+    # some instruments use to mark a missing measurement.
+    if not (np.isfinite(weather.getAirTemperature()) and np.isfinite(weather.getAirPressure())
+            and weather.getHumidity() > 0):
+        weather = None
     rotation = calculateImageParallacticAngle(visitInfo, wcs)
     dcrShift = []
     weight = [0.75, 0.25]
@@ -814,11 +826,11 @@ def calculateDcr(visitInfo, wcs, effectiveWavelength, bandwidth, dcrNumSubfilter
         diffRefractAmp0 = differentialRefraction(wavelength=wl0, wavelengthRef=effectiveWavelength,
                                                  elevation=visitInfo.getBoresightAzAlt().getLatitude(),
                                                  observatory=visitInfo.getObservatory(),
-                                                 weather=visitInfo.getWeather())
+                                                 weather=weather)
         diffRefractAmp1 = differentialRefraction(wavelength=wl1, wavelengthRef=effectiveWavelength,
                                                  elevation=visitInfo.getBoresightAzAlt().getLatitude(),
                                                  observatory=visitInfo.getObservatory(),
-                                                 weather=visitInfo.getWeather())
+                                                 weather=weather)
         if bbox is not None:
             pixelScale = wcs.getPixelScale(bbox.getCenter()).asArcseconds()
         else:
