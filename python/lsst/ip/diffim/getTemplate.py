@@ -1787,6 +1787,11 @@ class GetTemplateTask(pipeBase.PipelineTask):
         in the coadd, and adds back the un-shifted model of the source shifted to
         the position of each subfilter in this observation.
 
+        Both models are relative to a source with the average spectrum, so a
+        source with that spectrum is unchanged. The DCR that all sources have in
+        common is left for the PSF-matching kernel, which has to correct it for
+        the sources that are not in the catalog as well.
+
         Parameters
         ----------
         coadd : `lsst.afw.image.Exposure`
@@ -1799,8 +1804,8 @@ class GetTemplateTask(pipeBase.PipelineTask):
             Catalog of sub-band fluxes and model footprints for this patch. Each
             source is represented by a pair of records sharing the same id: one
             with ``isCoaddModel`` set, whose footprint is the DCR-smeared model
-            of the source in the coadd, and one without, whose footprint is the
-            un-shifted model.
+            of the source in the coadd minus that of the average source, and one
+            without, whose footprint is the un-shifted model.
         effectiveWavelength : `float`
             Effective wavelength of the filter, in nm.
         bandwidth : `float`
@@ -1840,15 +1845,18 @@ class GetTemplateTask(pipeBase.PipelineTask):
         for dcrRecord in dcrCatalog:
             if dcrRecord['isCoaddModel']:
                 continue
-            subfilterWeights = [dcrRecord[f'subfilterWeight_{subfilter}']
-                                for subfilter in range(nSubfilters)]
+            subfilterWeights = np.array([dcrRecord[f'subfilterWeight_{subfilter}']
+                                         for subfilter in range(nSubfilters)])
+            averageWeights = np.array([dcrRecord[f'averageWeight_{subfilter}']
+                                       for subfilter in range(nSubfilters)])
             # The correction only redistributes a source's flux between the
-            # subfilters if the weights sum to one. If they do not, applying it
-            # would change the flux of the source in the template, so leave the
-            # source uncorrected instead.
+            # subfilters if both sets of weights sum to one. If they do not,
+            # applying it would change the flux of the source in the template,
+            # so leave the source uncorrected instead.
             # Note the inverted comparison: a NaN weight must fail this check,
             # and every direct comparison with NaN is False.
-            deviation = abs(sum(subfilterWeights) - 1)
+            weightSums = np.array([np.sum(subfilterWeights), np.sum(averageWeights)])
+            deviation = np.max(np.abs(weightSums - 1))
             if not (deviation <= self.config.dcrWeightTolerance):
                 nBadWeights += 1
                 # Rank NaN weights above any finite deviation, so that they are
@@ -1856,7 +1864,7 @@ class GetTemplateTask(pipeBase.PipelineTask):
                 rank = np.inf if np.isnan(deviation) else deviation
                 if rank > worstDeviation:
                     worstDeviation = rank
-                    worstWeightSum = sum(subfilterWeights)
+                    worstWeightSum = weightSums[np.argmax(np.abs(weightSums - 1))]
                 continue
             footprint = dcrRecord.getFootprint()
             fpBBox = footprint.getBBox()
@@ -1880,7 +1888,7 @@ class GetTemplateTask(pipeBase.PipelineTask):
             correction = afwImage.ImageF(fpBBox)
             correction.array -= coaddFootprint.extractImage(fill=0.).array
             unshiftedModel = footprint.extractImage(fill=0.).array
-            for shift, subFlux in zip(dcrShift, subfilterWeights):
+            for shift, subFlux in zip(dcrShift, subfilterWeights - averageWeights):
                 correction.array += subFlux*ndimage.shift(unshiftedModel, shift)
             # Last check before the correction reaches the template: a single
             # non-finite pixel in either stored model would spread over the
@@ -1942,8 +1950,9 @@ class GetTemplateTask(pipeBase.PipelineTask):
         nSubfilters = nSubfilters.pop()
 
         names = dcrCatalog.schema.getNames()
-        missing = [f"subfilterWeight_{subfilter}" for subfilter in range(nSubfilters)
-                   if f"subfilterWeight_{subfilter}" not in names]
+        missing = [f"{name}_{subfilter}" for subfilter in range(nSubfilters)
+                   for name in ("subfilterWeight", "averageWeight")
+                   if f"{name}_{subfilter}" not in names]
         if missing:
             raise RuntimeError(f"DCR correction catalog has numSubfilters={nSubfilters}, but is "
                                f"missing the weight fields {missing}.")

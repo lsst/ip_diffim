@@ -50,6 +50,8 @@ N_SUBFILTERS = 3
 # The sub-band flux fractions of the simulated source. These must sum to one,
 # or `applyDcr` will refuse to correct the source.
 SUBFILTER_WEIGHTS = np.array([0.45, 0.33, 0.22])
+# The weights of the source whose DCR is left for the PSF-matching kernel.
+AVERAGE_WEIGHTS = np.array([0.30, 0.34, 0.36])
 SOURCE_FLUX = 1000.
 PIXEL_SCALE = 0.2  # arcseconds/pixel
 PSF_SIGMA = 1.5  # pixels
@@ -89,7 +91,8 @@ class DcrCorrectionTestCase(lsst.utils.tests.TestCase):
     A single point source is simulated as it would appear in each of a set of
     template visits and in one science visit. The coadd is the weighted mean of
     the template visits, so the correction has a known target: the appearance of
-    the source in the science visit.
+    the source in the science visit, except for the change that a source with the
+    average weights would also need.
     """
     def setUp(self):
         self.size = 80
@@ -112,21 +115,27 @@ class DcrCorrectionTestCase(lsst.utils.tests.TestCase):
                                    for hourAngle in (20., 90., 150.)]
         self.scienceVisitInfo = makeVisitInfo(40., 100.)
 
-        # The three models the correction relates: the source as it appears in
-        # the coadd, the same source with no DCR applied, and the source as it
-        # appears in the science visit.
+        # The models the correction relates: the source as it appears in the
+        # coadd, on its own and relative to the average source, the same source
+        # with no DCR applied, and the source as it should appear in the
+        # corrected template.
         self.smearedModel = SOURCE_FLUX*np.mean([self._smear(visitInfo)
                                                  for visitInfo in self.templateVisitInfos], axis=0)
+        averageModel = SOURCE_FLUX*np.mean([self._smear(visitInfo, AVERAGE_WEIGHTS)
+                                            for visitInfo in self.templateVisitInfos], axis=0)
+        self.relativeModel = self.smearedModel - averageModel
         self.unshiftedModel = SOURCE_FLUX*self.psf
-        self.truth = SOURCE_FLUX*self._smear(self.scienceVisitInfo)
+        self.truth = (SOURCE_FLUX*(self._smear(self.scienceVisitInfo)
+                                   - self._smear(self.scienceVisitInfo, AVERAGE_WEIGHTS))
+                      + averageModel)
 
     def _dcrShift(self, visitInfo):
         return calculateDcr(visitInfo, self.wcs, EFFECTIVE_WAVELENGTH, BANDWIDTH, N_SUBFILTERS)
 
-    def _smear(self, visitInfo):
+    def _smear(self, visitInfo, weights=SUBFILTER_WEIGHTS):
         """The unit-flux appearance of the source in one visit."""
         return sum(weight*ndimage.shift(self.psf, shift)
-                   for weight, shift in zip(SUBFILTER_WEIGHTS, self._dcrShift(visitInfo)))
+                   for weight, shift in zip(weights, self._dcrShift(visitInfo)))
 
     def makeCoadd(self, bbox=None):
         """A coadd containing the DCR-smeared source on a flat background."""
@@ -145,6 +154,7 @@ class DcrCorrectionTestCase(lsst.utils.tests.TestCase):
         schema.addField("isCoaddModel", "Flag", doc="Is this the model of the source in the coadd?")
         for subfilter in range(nSubfilters):
             schema.addField(f"subfilterWeight_{subfilter}", "F", doc="Sub-band flux fraction.")
+            schema.addField(f"averageWeight_{subfilter}", "F", doc="Average sub-band flux fraction.")
         return schema
 
     def makeFootprint(self, array, spans=None, bbox=None):
@@ -157,15 +167,15 @@ class DcrCorrectionTestCase(lsst.utils.tests.TestCase):
 
     def makeCatalog(self, weights=SUBFILTER_WEIGHTS, unshifted=None, smeared=None,
                     paired=True, spans=None, coaddSpans=None, nSubfilters=N_SUBFILTERS,
-                    sourceId=7):
+                    sourceId=7, averageWeights=AVERAGE_WEIGHTS):
         """A DCR correction catalog holding one source.
 
         Each source is a pair of records sharing an id: one holding the
         un-shifted model and one, flagged ``isCoaddModel``, holding the model of
-        the source as it appears in the coadd.
+        the source as it appears in the coadd, relative to the average source.
         """
         unshifted = self.unshiftedModel if unshifted is None else unshifted
-        smeared = self.smearedModel if smeared is None else smeared
+        smeared = self.relativeModel if smeared is None else smeared
         catalog = afwTable.SourceCatalog(self.makeSchema(nSubfilters))
         kinds = [(False, unshifted, spans)]
         if paired:
@@ -175,8 +185,9 @@ class DcrCorrectionTestCase(lsst.utils.tests.TestCase):
             record.setId(sourceId)
             record["isCoaddModel"] = isCoaddModel
             record["numSubfilters"] = nSubfilters
-            for subfilter, weight in enumerate(weights):
+            for subfilter, (weight, average) in enumerate(zip(weights, averageWeights)):
                 record[f"subfilterWeight_{subfilter}"] = weight
+                record[f"averageWeight_{subfilter}"] = average
             record.setFootprint(self.makeFootprint(array, spans=recordSpans))
         return catalog
 
@@ -232,7 +243,7 @@ class DcrCorrectionTestCase(lsst.utils.tests.TestCase):
     # -----------------------------------------------------------------
     def testCorrectsToScienceVisit(self):
         """The corrected coadd matches the appearance of the source in the
-        science visit.
+        science visit, apart from the change that the average source needs.
 
         This is what distinguishes correcting with the un-shifted model from
         re-shifting the model of the source in the coadd, which would apply the
@@ -242,6 +253,12 @@ class DcrCorrectionTestCase(lsst.utils.tests.TestCase):
         before, after = self.applyDcr(self.makeCatalog())
         self.assertLess(self.matchedFilterResidual(after), 1e-6)
         self.assertLess(self.matchedFilterResidual(after), self.matchedFilterResidual(before)/100)
+
+    def testAverageSourceUnchanged(self):
+        """A source with the average weights is left for the matching kernel."""
+        before, after = self.applyDcr(self.makeCatalog(weights=AVERAGE_WEIGHTS,
+                                                       smeared=np.zeros_like(self.smearedModel)))
+        self.assertFloatsAlmostEqual(after, before, atol=1e-4)
 
     def testFluxConserved(self):
         """Redistributing a source between subfilters does not change its flux.
@@ -263,8 +280,8 @@ class DcrCorrectionTestCase(lsst.utils.tests.TestCase):
     def testDcrScaleZeroIsIdentity(self):
         """With no shift applied, the correction cancels exactly."""
         before, after = self.applyDcr(self.makeCatalog(), task=self.makeTask(dcrScale=0.))
-        # The subtracted model is the smeared one and the added model is the
-        # un-shifted one, so this is not a no-op, but it must not move flux.
+        # The subtracted model is still smeared, so this is not a no-op, but it
+        # must not move flux.
         self.assertFloatsAlmostEqual(after.sum(), before.sum(), rtol=1e-4)
 
     def testEmptyCatalog(self):
@@ -325,6 +342,8 @@ class DcrCorrectionTestCase(lsst.utils.tests.TestCase):
             with self.subTest(weights=weights):
                 self.assertSkipped(self.makeCatalog(weights=weights),
                                    "weights do not sum to one")
+                self.assertSkipped(self.makeCatalog(averageWeights=weights),
+                                   "weights do not sum to one")
 
     def testWeightSumTolerance(self):
         """Weights are accepted or rejected either side of the tolerance."""
@@ -344,12 +363,14 @@ class DcrCorrectionTestCase(lsst.utils.tests.TestCase):
                 weights[1] = badValue
                 self.assertSkipped(self.makeCatalog(weights=weights),
                                    "weights do not sum to one")
+                self.assertSkipped(self.makeCatalog(averageWeights=weights),
+                                   "weights do not sum to one")
 
     def testNonFiniteModel(self):
         """A single bad pixel in a model does not reach the coadd."""
         for isCoaddModel in (False, True):
             with self.subTest(isCoaddModel=isCoaddModel):
-                bad = (self.smearedModel if isCoaddModel else self.unshiftedModel).copy()
+                bad = (self.relativeModel if isCoaddModel else self.unshiftedModel).copy()
                 bad[int(self.center.getY()), int(self.center.getX())] = np.nan
                 kwargs = {"smeared": bad} if isCoaddModel else {"unshifted": bad}
                 self.assertSkipped(self.makeCatalog(**kwargs), "was not finite")
