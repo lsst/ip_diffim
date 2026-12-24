@@ -666,6 +666,19 @@ class FitThroughputTestCase(lsst.utils.tests.TestCase):
         result = fitThroughput(Table({"wavelength": wavelengths*u.nm, "throughput": throughput}))
         self.assertFloatsAlmostEqual(result.bandwidth, high - low, atol=1e-9)
 
+    def testAbsorptionFeatureIgnored(self):
+        """A narrow absorption feature inside the band is not its edge.
+
+        The telluric A band at 760 nm drops below the half maximum in the
+        middle of the i band.
+        """
+        low, high = 400., 550.
+        wavelengths, throughput = self.makeTrapezoid(low=low, high=high)
+        absorbed = (wavelengths > 500.) & (wavelengths < 503.)
+        throughput[absorbed] = 0.3*np.max(throughput)
+        result = fitThroughput(Table({"wavelength": wavelengths*u.nm, "throughput": throughput}))
+        self.assertFloatsAlmostEqual(result.bandwidth, high - low, atol=1e-9)
+
     def testAsymmetricBand(self):
         """The effective wavelength is the throughput-weighted mean, which for
         an asymmetric curve is not the midpoint of the band.

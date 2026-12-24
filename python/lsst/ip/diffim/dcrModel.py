@@ -939,9 +939,9 @@ def fitThroughput(throughput):
     system throughput gives 477.7 nm and 150.0 nm, against the 476.31 nm and
     147 nm (552 - 405) used in the unit tests.
 
-    The half maximum is crossed only on either side of the peak, so that
-    out-of-band structure such as the y band red leak cannot inflate the
-    measured bandwidth.
+    Only the contiguous region around the peak is used, so that out-of-band
+    structure such as the y band red leak cannot inflate the measured
+    bandwidth. Narrow absorption features inside the band are ignored.
     """
     wavelengths = throughput["wavelength"]
     if getattr(wavelengths, "unit", None) is not None:
@@ -954,15 +954,18 @@ def fitThroughput(throughput):
 
     effectiveWavelength = np.sum(wl*th)/np.sum(th)
 
-    # Walk outwards from the peak so that a secondary lobe above the half
-    # maximum is not mistaken for the edge of the band.
+    # Isolate the contiguous band around the peak first, so that a separate
+    # red leak is not included. Then take the outermost half maximum crossings
+    # inside it, since narrow absorption such as the telluric A band at 760 nm
+    # can drop below the half maximum in the middle of the i band.
     peak = np.argmax(th)
-    halfMax = th[peak]/2
-    below = np.nonzero(th[:peak] < halfMax)[0]
-    above = np.nonzero(th[peak:] < halfMax)[0]
+    outside = th < 0.02*th[peak]
+    below = np.nonzero(outside[:peak])[0]
+    above = np.nonzero(outside[peak:])[0]
     first = below[-1] + 1 if below.size else 0
     last = peak + above[0] - 1 if above.size else len(th) - 1
-    bandwidth = wl[last] - wl[first]
+    inside = first + np.nonzero(th[first:last + 1] >= th[peak]/2)[0]
+    bandwidth = wl[inside[-1]] - wl[inside[0]]
 
     return pipeBase.Struct(effectiveWavelength=effectiveWavelength,
                            bandwidth=bandwidth,
