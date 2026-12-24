@@ -25,7 +25,6 @@ import functools
 import astropy.units
 from astropy.stats import gaussian_sigma_to_fwhm
 import numpy as np
-from scipy import ndimage
 
 import lsst.afw.detection as afwDetection
 import lsst.afw.image as afwImage
@@ -54,7 +53,7 @@ from lsst.images import (
 )
 from lsst.obs.base import MakeRawVisitInfoViaObsInfo
 from lsst.skymap import BaseSkyMap
-from lsst.ip.diffim.dcrModel import calculateDcr
+from lsst.ip.diffim.dcrModel import calculateDcr, calculateDcrTransfer
 from lsst.ip.diffim.utils import (
     checkTemplateIsSufficient,
     evaluateMeanPsfFwhm,
@@ -1769,13 +1768,14 @@ class GetTemplateTask(pipeBase.PipelineTask):
         the average DCR of all of the visits that went into it, while in the
         science image they are shifted by the DCR of that observation alone. For
         each modeled source this subtracts the model of the source as it appears
-        in the coadd, and adds back the un-shifted model of the source shifted to
-        the position of each subfilter in this observation.
+        in the coadd, and adds the model of the source as it would appear in
+        this observation.
 
-        Both models are relative to a source with the average spectrum, so a
-        source with that spectrum is unchanged. The DCR that all sources have in
-        common is left for the PSF-matching kernel, which has to correct it for
-        the sources that are not in the catalog as well.
+        Both models are the difference between the source and a source with the
+        average spectrum, so a source with that spectrum is unchanged. The DCR
+        that all sources have in common is left for the PSF-matching kernel,
+        which has to correct it for the sources that are not in the catalog as
+        well.
 
         Parameters
         ----------
@@ -1790,7 +1790,7 @@ class GetTemplateTask(pipeBase.PipelineTask):
             source is represented by a pair of records sharing the same id: one
             with ``isCoaddModel`` set, whose footprint is the DCR-smeared model
             of the source in the coadd minus that of the average source, and one
-            without, whose footprint is the un-shifted model.
+            without, whose footprint is the model of the average source.
 
         Returns
         -------
@@ -1816,6 +1816,11 @@ class GetTemplateTask(pipeBase.PipelineTask):
                              dcrShift)
             return coadd
 
+        # The average source is the same for the whole catalog.
+        averageWeights = np.array([dcrCatalog[0][f"averageWeight_{subfilter}"]
+                                   for subfilter in range(nSubfilters)])
+        transfers = {}
+
         # Each source has a second record holding the model of the source as it
         # appears in the coadd, which is what has to be subtracted.
         coaddModels = {record.getId(): record.getFootprint()
@@ -1831,8 +1836,6 @@ class GetTemplateTask(pipeBase.PipelineTask):
                 continue
             subfilterWeights = np.array([dcrRecord[f'subfilterWeight_{subfilter}']
                                          for subfilter in range(nSubfilters)])
-            averageWeights = np.array([dcrRecord[f'averageWeight_{subfilter}']
-                                       for subfilter in range(nSubfilters)])
             # The correction only redistributes a source's flux between the
             # subfilters if both sets of weights sum to one. If they do not,
             # applying it would change the flux of the source in the template,
@@ -1870,13 +1873,13 @@ class GetTemplateTask(pipeBase.PipelineTask):
             # once at the end, so that flux moving in from beyond the coadd edge
             # is not lost.
             correction = afwImage.ImageF(fpBBox)
-            correction.array -= coaddFootprint.extractImage(fill=0.).array
             unshiftedModel = footprint.extractImage(fill=0.).array
-            # The model is centered on the position of a source with the average
-            # weights, so the shifts have to be relative to that source.
-            relativeShift = dcrShift - averageWeights @ dcrShift
-            for shift, subFlux in zip(relativeShift, subfilterWeights - averageWeights):
-                correction.array += subFlux*ndimage.shift(unshiftedModel, shift)
+            shape = unshiftedModel.shape
+            if shape not in transfers:
+                transfers[shape] = calculateDcrTransfer(dcrShift, averageWeights, shape)
+            transform = np.fft.rfft2(unshiftedModel)*np.tensordot(subfilterWeights, transfers[shape], axes=1)
+            correction.array[:] = np.fft.irfft2(transform, s=shape)
+            correction.array -= coaddFootprint.extractImage(fill=0.).array
             # Last check before the correction reaches the template: a single
             # non-finite pixel in either stored model would spread over the
             # whole footprint when it is shifted, and would then be averaged

@@ -34,7 +34,8 @@ import lsst.afw.image as afwImage
 import lsst.afw.math as afwMath
 import lsst.geom as geom
 from lsst.geom import arcseconds, degrees, radians, arcminutes
-from lsst.ip.diffim.dcrModel import (DcrModel, calculateDcr, calculateImageParallacticAngle,
+from lsst.ip.diffim.dcrModel import (DcrModel, calculateDcr, calculateDcrTransfer,
+                                     calculateImageParallacticAngle,
                                      applyDcr, fitThroughput, wavelengthGenerator)
 from lsst.obs.base import MakeRawVisitInfoViaObsInfo
 from lsst.meas.algorithms.testUtils import plantSources
@@ -338,6 +339,32 @@ class DcrModelTestTask(lsst.utils.tests.TestCase):
         for weather in ((np.nan, 73892., 40.), (15., np.nan, 40.), (15., 73892., np.nan), (15., 73892., 0.)):
             with self.subTest(weather=weather):
                 self.assertFloatsEqual(calculateShift(*weather), typical)
+
+    def testDcrTransfer(self):
+        """Test that the image of an average star can be changed to that of a
+        star with another spectrum.
+        """
+        shape = (35, 41)
+        shifts = np.array([[0.9, -0.5], [0.1, 0.1], [-0.7, 0.4]])
+        averageWeights = np.array([0.3, 0.3, 0.4])
+        weights = np.array([0.5, 0.3, 0.2])
+        yy, xx = np.mgrid[:shape[0], :shape[1]]
+
+        def drawStar(weights):
+            return sum(weight*np.exp(-((yy - 17.2 - dy)**2 + (xx - 19.7 - dx)**2)/(2*2.**2))
+                       for weight, (dy, dx) in zip(weights, shifts))
+
+        transfer = calculateDcrTransfer(shifts, averageWeights, shape)
+        self.assertFloatsAlmostEqual(np.abs(np.tensordot(averageWeights, transfer, axes=1)), 0., atol=1e-14)
+        average = drawStar(averageWeights)
+        change = np.fft.irfft2(np.fft.rfft2(average)*np.tensordot(weights, transfer, axes=1), s=shape)
+        expected = drawStar(weights) - average
+        self.assertGreater(np.abs(expected).max(), 0.05)
+        # Only the first terms of a series are used, so this is approximate.
+        self.assertFloatsAlmostEqual(change, expected, atol=0.02*np.abs(expected).max())
+        # Only the shifts between the subfilters matter.
+        moved = calculateDcrTransfer(shifts + np.array([1.2, -3.4]), averageWeights, shape)
+        self.assertFloatsAlmostEqual(np.abs(moved - transfer), 0., atol=1e-12)
 
     def testDcrSubfilterOrder(self):
         """Test that the bluest subfilter always has the largest DCR amplitude.

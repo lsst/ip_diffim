@@ -28,7 +28,8 @@ import lsst.afw.image as afwImage
 import lsst.geom as geom
 import lsst.pipe.base as pipeBase
 
-__all__ = ["DcrModel", "applyDcr", "calculateDcr", "calculateImageParallacticAngle", "fitThroughput"]
+__all__ = ["DcrModel", "applyDcr", "calculateDcr", "calculateDcrTransfer",
+           "calculateImageParallacticAngle", "fitThroughput"]
 
 
 class DcrModel:
@@ -851,6 +852,45 @@ def calculateDcr(visitInfo, wcs, effectiveWavelength, bandwidth, dcrNumSubfilter
             shiftY = diffRefractPix*np.cos(rotation.asRadians())
             dcrShift.append((shiftY, shiftX))
     return dcrShift
+
+
+def calculateDcrTransfer(dcrShift, averageWeights, shape):
+    """Calculate the Fourier transform of the change to the image of a source
+    with the average spectrum, if all of its flux were in each subfilter.
+
+    Images of stars already include the DCR of the average star, and so do the
+    PSFs measured from them. This multiplies the Fourier transform of such an
+    image to give the difference made by the color of a source.
+
+    Parameters
+    ----------
+    dcrShift : `numpy.ndarray`, (nSubfilters, 2)
+        Shift of each subfilter in pixels, using numpy axes ordering (Y, X).
+    averageWeights : `numpy.ndarray`, (nSubfilters,)
+        Fraction of the flux of the average source in each subfilter.
+    shape : `tuple` [`int`, `int`]
+        Shape of the images that will be transformed.
+
+    Returns
+    -------
+    transfer : `numpy.ndarray`, (nSubfilters, shape[0], shape[1]//2 + 1)
+        Fourier transform for each subfilter, to multiply the output of
+        `numpy.fft.rfft2`. The sum of these multiplied by ``averageWeights`` is
+        zero, so the shifts can be relative to any position.
+    """
+    dcrShift = np.asarray(dcrShift)
+    # Measure the shifts from the average source, so that its transform is
+    # close to one at low frequencies.
+    dcrShift = dcrShift - averageWeights @ dcrShift
+    ky = np.fft.fftfreq(shape[0])[:, np.newaxis]
+    kx = np.fft.rfftfreq(shape[1])
+    phases = np.array([np.exp(-2j*np.pi*(ky*dy + kx*dx)) for dy, dx in dcrShift])
+    average = np.tensordot(averageWeights, phases, axes=1)
+    # Divide by the transform of the average source to remove its DCR. Use the
+    # first terms of the series for the inverse, which is well behaved at the
+    # high frequencies where the transform is close to zero.
+    inverse = 1 + (1 - average) + (1 - average)**2
+    return (phases - average)*inverse
 
 
 def calculateImageParallacticAngle(visitInfo, wcs):

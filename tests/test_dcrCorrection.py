@@ -33,7 +33,7 @@ import astropy.units as u
 from astropy.coordinates import AltAz, EarthLocation, SkyCoord
 from astropy.time import Time
 import numpy as np
-from scipy import ndimage
+from scipy import ndimage, signal
 
 import lsst.afw.coord as afwCoord
 import lsst.afw.detection as afwDet
@@ -59,7 +59,7 @@ SUBFILTER_WEIGHTS = np.array([0.45, 0.33, 0.22])
 AVERAGE_WEIGHTS = np.array([0.30, 0.34, 0.36])
 SOURCE_FLUX = 1000.
 PIXEL_SCALE = 0.2  # arcseconds/pixel
-PSF_SIGMA = 1.5  # pixels
+PSF_SIGMA = 2.  # pixels
 BACKGROUND = 10.
 
 
@@ -120,19 +120,13 @@ class DcrCorrectionTestCase(lsst.utils.tests.TestCase):
                                    for hourAngle in (20., 90., 150.)]
         self.scienceVisitInfo = makeVisitInfo(40., 100.)
 
-        # The models the correction relates: the source as it appears in the
-        # coadd, on its own and relative to the average source, the same source
-        # with no DCR applied, and the source as it should appear in the
-        # corrected template.
+        # The models the correction relates: the source and the average source
+        # as they appear in the coadd.
         self.smearedModel = SOURCE_FLUX*np.mean([self._smear(visitInfo)
                                                  for visitInfo in self.templateVisitInfos], axis=0)
-        averageModel = SOURCE_FLUX*np.mean([self._smear(visitInfo, AVERAGE_WEIGHTS)
-                                            for visitInfo in self.templateVisitInfos], axis=0)
-        self.relativeModel = self.smearedModel - averageModel
-        self.unshiftedModel = SOURCE_FLUX*self.psf
-        self.truth = (SOURCE_FLUX*(self._smear(self.scienceVisitInfo)
-                                   - self._smear(self.scienceVisitInfo, AVERAGE_WEIGHTS))
-                      + averageModel)
+        self.averageModel = SOURCE_FLUX*np.mean([self._smear(visitInfo, AVERAGE_WEIGHTS)
+                                                 for visitInfo in self.templateVisitInfos], axis=0)
+        self.relativeModel = self.smearedModel - self.averageModel
 
     def _dcrShift(self, visitInfo):
         """The shift of each subfilter, relative to the average source."""
@@ -179,11 +173,12 @@ class DcrCorrectionTestCase(lsst.utils.tests.TestCase):
                     effectiveWavelength=EFFECTIVE_WAVELENGTH, bandwidth=BANDWIDTH):
         """A DCR correction catalog holding one source.
 
-        Each source is a pair of records sharing an id: one holding the
-        un-shifted model and one, flagged ``isCoaddModel``, holding the model of
-        the source as it appears in the coadd, relative to the average source.
+        Each source is a pair of records sharing an id: one holding the model
+        of the average source and one, flagged ``isCoaddModel``, holding the
+        model of the source as it appears in the coadd, relative to the average
+        source.
         """
-        unshifted = self.unshiftedModel if unshifted is None else unshifted
+        unshifted = self.averageModel if unshifted is None else unshifted
         smeared = self.relativeModel if smeared is None else smeared
         catalog = afwTable.SourceCatalog(self.makeSchema(nSubfilters))
         wavelengths = effectiveWavelength + bandwidth*((np.arange(nSubfilters) + 0.5)/nSubfilters - 0.5)
@@ -218,19 +213,22 @@ class DcrCorrectionTestCase(lsst.utils.tests.TestCase):
         task.applyDcr(coadd, visitInfo, catalog)
         return before, coadd.image.array
 
-    def matchedFilterResidual(self, image):
-        """Significance of the difference between an image and the truth.
+    def subtractionResidual(self, image):
+        """Significance of the source in the difference between a template and
+        the science image, as a fraction of its flux.
 
-        The residual is correlated with the PSF, since that is the scale on
-        which a residual would be detected as a spurious source, and is reported
-        as a fraction of the flux of the source.
+        The matching kernel is the one that turns the average source in the
+        template into the average source in the science image. Rather than solve
+        for it, convolve each image with the average source of the other. The
+        PSF is about as wide as that convolution, so this is the scale on which
+        a residual would be detected as a spurious source.
         """
+        scienceAverage = self._smear(self.scienceVisitInfo, AVERAGE_WEIGHTS)
+        residual = (signal.fftconvolve(image - BACKGROUND, scienceAverage, mode="same")
+                    - signal.fftconvolve(self._smear(self.scienceVisitInfo), self.averageModel, mode="same"))
         box = self.footprintBox
         region = (slice(box.getBeginY(), box.getEndY()), slice(box.getBeginX(), box.getEndX()))
-        residual = (image - BACKGROUND - self.truth)[region]
-        kernel = self.psf[region]
-        kernel = kernel/np.sqrt((kernel**2).sum())
-        return np.abs(ndimage.correlate(residual, kernel, mode="constant")).max()/SOURCE_FLUX
+        return np.abs(residual[region]).max()/np.sqrt((scienceAverage**2).sum())/SOURCE_FLUX
 
     def assertUncorrected(self, before, after):
         self.assertImagesEqual(afwImage.ImageF(before), afwImage.ImageF(after))
@@ -254,16 +252,16 @@ class DcrCorrectionTestCase(lsst.utils.tests.TestCase):
     # -----------------------------------------------------------------
     def testCorrectsToScienceVisit(self):
         """The corrected coadd matches the appearance of the source in the
-        science visit, apart from the change that the average source needs.
+        science visit, after the change that the average source needs.
 
-        This is what distinguishes correcting with the un-shifted model from
-        re-shifting the model of the source in the coadd, which would apply the
-        DCR of the template visits and of the science visit on top of each
-        other.
+        This is what distinguishes correcting with the model of the average
+        source from re-shifting the model of the source in the coadd, which
+        would apply the DCR of the template visits and of the science visit on
+        top of each other.
         """
         before, after = self.applyDcr(self.makeCatalog())
-        self.assertLess(self.matchedFilterResidual(after), 1e-6)
-        self.assertLess(self.matchedFilterResidual(after), self.matchedFilterResidual(before)/100)
+        self.assertGreater(self.subtractionResidual(before), 5e-3)
+        self.assertLess(self.subtractionResidual(after), 3e-4)
 
     def testAverageSourceUnchanged(self):
         """A source with the average weights is left for the matching kernel."""
@@ -295,12 +293,14 @@ class DcrCorrectionTestCase(lsst.utils.tests.TestCase):
         self.assertGreater(np.abs(narrow - before).max(), 1.)
         self.assertFloatsAlmostEqual(narrow, scaled, atol=0.1*np.abs(narrow - before).max())
 
-    def testDcrScaleZeroIsIdentity(self):
-        """With no shift applied, the correction cancels exactly."""
+    def testDcrScaleZero(self):
+        """With no shift, the source looks the same as the average source."""
         before, after = self.applyDcr(self.makeCatalog(), task=self.makeTask(dcrScale=0.))
-        # The subtracted model is still smeared, so this is not a no-op, but it
-        # must not move flux.
-        self.assertFloatsAlmostEqual(after.sum(), before.sum(), rtol=1e-4)
+        box = self.footprintBox
+        region = (slice(box.getBeginY(), box.getEndY()), slice(box.getBeginX(), box.getEndX()))
+        expected = (BACKGROUND + self.averageModel)[region]
+        self.assertFloatsAlmostEqual(after[region], expected, atol=1e-4)
+        self.assertGreater(np.abs(before[region] - expected).max(), 1.)
 
     def testEmptyCatalog(self):
         """A catalog with no sources leaves the coadd untouched."""
@@ -388,7 +388,7 @@ class DcrCorrectionTestCase(lsst.utils.tests.TestCase):
         """A single bad pixel in a model does not reach the coadd."""
         for isCoaddModel in (False, True):
             with self.subTest(isCoaddModel=isCoaddModel):
-                bad = (self.relativeModel if isCoaddModel else self.unshiftedModel).copy()
+                bad = (self.relativeModel if isCoaddModel else self.averageModel).copy()
                 bad[int(self.center.getY()), int(self.center.getX())] = np.nan
                 kwargs = {"smeared": bad} if isCoaddModel else {"unshifted": bad}
                 self.assertSkipped(self.makeCatalog(**kwargs), "was not finite")
