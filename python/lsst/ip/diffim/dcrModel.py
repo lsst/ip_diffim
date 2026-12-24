@@ -805,7 +805,7 @@ def calculateDcr(visitInfo, wcs, effectiveWavelength, bandwidth, dcrNumSubfilter
         The 2D shift due to DCR, in pixels.
         Uses numpy axes ordering (Y, X).
     """
-    rotation = calculateImageParallacticAngle(visitInfo)
+    rotation = calculateImageParallacticAngle(visitInfo, wcs)
     dcrShift = []
     weight = [0.75, 0.25]
     for wl0, wl1 in wavelengthGenerator(effectiveWavelength, bandwidth, dcrNumSubfilters):
@@ -841,30 +841,38 @@ def calculateDcr(visitInfo, wcs, effectiveWavelength, bandwidth, dcrNumSubfilter
     return dcrShift
 
 
-def calculateImageParallacticAngle(visitInfo, wcs=None):
-    """Calculate the total sky rotation angle of an exposure.
+def calculateImageParallacticAngle(visitInfo, wcs):
+    """Calculate the direction of zenith in the pixel coordinates of an image.
 
     Parameters
     ----------
     visitInfo : `lsst.afw.image.VisitInfo`
         Metadata for the exposure.
-    wcs : `lsst.afw.geom.SkyWcs`, optional
-        Coordinate system definition (wcs) for the exposure.
-        Deprecated, will be removed following v30.
+    wcs : `lsst.afw.geom.SkyWcs`
+        Coordinate system definition (wcs) of the image. This need not be the
+        frame the visit was observed in; for a warp or a coadd it is the WCS of
+        the patch.
 
     Returns
     -------
     `lsst.geom.Angle`
-        The rotation of the image axis, East from North.
-        Equal to the parallactic angle plus any additional rotation of the
-        coordinate system.
-        A rotation angle of 0 degrees is defined with
-        North along the +y axis and East along the +x axis.
-        A rotation angle of 90 degrees is defined with
-        North along the +x axis and East along the -y axis.
+        The angle from the +y axis to the direction of zenith, increasing
+        toward the +x axis.
+
+    Notes
+    -----
+    The angle is measured by offsetting the boresight toward zenith and mapping
+    it through ``wcs``, so any rotation and either parity of the image is
+    accounted for. The rotation angle of the camera is not used, since it says
+    nothing about the orientation of an image that has been warped.
     """
-    rotAngle = visitInfo.boresightParAngle - visitInfo.boresightRotAngle
-    return rotAngle
+    # The parallactic angle is measured from North through East, while the
+    # bearing of an offset is measured from East through North.
+    bearing = 90*geom.degrees - visitInfo.boresightParAngle
+    boresight = visitInfo.boresightRaDec
+    start = wcs.skyToPixel(boresight)
+    end = wcs.skyToPixel(boresight.offset(bearing, 1*geom.arcseconds))
+    return np.arctan2(end.x - start.x, end.y - start.y)*geom.radians
 
 
 def wavelengthGenerator(effectiveWavelength, bandwidth, dcrNumSubfilters):

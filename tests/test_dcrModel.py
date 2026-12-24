@@ -299,11 +299,29 @@ class DcrModelTestTask(lsst.utils.tests.TestCase):
                                                 self.dcrNumSubfilters)
                 for refShift, dcrShift in zip(refShifts, dcrShifts):
                     # Use a fairly loose tolerance, since 1% of a pixel is good enough agreement.
-                    if wcs.isFlipped:
-                        self.assertFloatsAlmostEqual(refShift[1], dcrShift[1], rtol=1e-2, atol=1e-2)
-                    else:
-                        self.assertFloatsAlmostEqual(-refShift[1], dcrShift[1], rtol=1e-2, atol=1e-2)
+                    self.assertFloatsAlmostEqual(refShift[1], dcrShift[1], rtol=1e-2, atol=1e-2)
                     self.assertFloatsAlmostEqual(refShift[0], dcrShift[0], rtol=1e-2, atol=1e-2)
+
+    def testDcrWarpFrame(self):
+        """Check the DCR direction in the frame of a warp or coadd.
+
+        The pixel grid of a patch has North up regardless of the rotation angle
+        of the camera, so the direction has to come from the WCS.
+        """
+        for testIter in range(self.nRandIter):
+            rotAngle = 360.*self.rng.rand()*degrees
+            azimuth = 360.*self.rng.rand()*degrees
+            elevation = (45. + self.rng.rand()*40.)*degrees  # Restrict to 45 < elevation < 85 degrees
+            visitInfo = self.makeDummyVisitInfo(azimuth, elevation, rotAngle=rotAngle.asDegrees())
+            wcs = self.makeDummyWcs(0.*degrees, 0.2*arcseconds, crval=visitInfo.getBoresightRaDec(),
+                                    flipX=False)
+            dcrShifts = calculateDcr(visitInfo, wcs, self.effectiveWavelength, self.bandwidth,
+                                     self.dcrNumSubfilters)
+            refShifts = calculateAstropyDcr(visitInfo, wcs, self.effectiveWavelength, self.bandwidth,
+                                            self.dcrNumSubfilters)
+            for refShift, dcrShift in zip(refShifts, dcrShifts):
+                self.assertFloatsAlmostEqual(refShift[1], dcrShift[1], rtol=1e-2, atol=1e-2)
+                self.assertFloatsAlmostEqual(refShift[0], dcrShift[0], rtol=1e-2, atol=1e-2)
 
     def testDcrSubfilterOrder(self):
         """Test that the bluest subfilter always has the largest DCR amplitude.
@@ -318,7 +336,7 @@ class DcrModelTestTask(lsst.utils.tests.TestCase):
             dcrShift = calculateDcr(visitInfo, wcs, self.effectiveWavelength, self.bandwidth,
                                     self.dcrNumSubfilters)
             # First check that the blue subfilter amplitude is greater than the red subfilter
-            rotation = calculateImageParallacticAngle(visitInfo).asRadians()
+            rotation = calculateImageParallacticAngle(visitInfo, wcs).asRadians()
             ampShift = [dcr[1]*np.sin(rotation) + dcr[0]*np.cos(rotation) for dcr in dcrShift]
             self.assertGreater(ampShift[0], 0.)  # The blue subfilter should be shifted towards zenith
             self.assertLess(ampShift[2], 0.)  # The red subfilter should be shifted away from zenith
@@ -354,7 +372,8 @@ class DcrModelTestTask(lsst.utils.tests.TestCase):
         azimuth = 130.*degrees
         elevation = 70.*degrees
         visitInfo = self.makeDummyVisitInfo(azimuth, elevation, rotAngle=rotAngle.asDegrees())
-        rotAngle = calculateImageParallacticAngle(visitInfo)
+        wcs = self.makeDummyWcs(rotAngle, 0.2*arcseconds, crval=visitInfo.getBoresightRaDec())
+        rotAngle = calculateImageParallacticAngle(visitInfo, wcs)
         refAngle = -1.0848032636337364*radians
         self.assertAnglesAlmostEqual(refAngle, rotAngle)
 
@@ -370,7 +389,8 @@ class DcrModelTestTask(lsst.utils.tests.TestCase):
             rotAngle = 360*self.rng.rand()*degrees
             elevation = (45. + self.rng.rand()*40.)*degrees  # Restrict to 45 < elevation < 85 degrees
             visitInfo = self.makeDummyVisitInfo(azimuth, elevation, rotAngle=rotAngle.asDegrees())
-            parAngle = calculateImageParallacticAngle(visitInfo)
+            wcs = self.makeDummyWcs(rotAngle, 0.2*arcseconds, crval=visitInfo.getBoresightRaDec())
+            parAngle = calculateImageParallacticAngle(visitInfo, wcs)
             self.assertAnglesAlmostEqual(visitInfo.boresightParAngle, geom.Angle(0.),
                                          maxDiff=coordinateTolerance)
             self.assertAnglesAlmostEqual(rotAngle, -parAngle, maxDiff=coordinateTolerance)
