@@ -171,6 +171,95 @@ class DetectAndMeasureTestBase:
 
         return self.detectionTask(config=config)
 
+    def _make_no_data_images(self):
+        """Make images with a crowded region that has no template coverage.
+
+        Returns
+        -------
+        science, matchedTemplate, difference : `lsst.afw.image.ExposureF`
+            Simulated images. The template is zero and masked ``NO_DATA`` on
+            the left side, so the stars there are not subtracted.
+        sources, transients : `lsst.afw.table.SourceCatalog`
+            Truth catalogs of the stars, and of the transients in the region
+            with template coverage.
+        noDataWidth : `int`
+            Number of columns masked ``NO_DATA``.
+        """
+        x0, y0 = 123, 456
+        size = 400
+        noDataWidth = 200
+        nCrowded = 150
+        kwargs = {"psfSize": 2.4, "xSize": size, "ySize": size, "x0": x0, "y0": y0}
+        rng = np.random.RandomState(3)
+        # A column of stars that straddle the edges of both the NO_DATA region
+        # and the cleared area inside it, for a range of offsets.
+        yEdge = np.arange(20, size - 20, 12)
+        xEdge = noDataWidth - np.linspace(-5, 45, len(yEdge))
+        xLoc = x0 + np.concatenate([xEdge, rng.uniform(20, noDataWidth, nCrowded)])
+        yLoc = y0 + np.concatenate([yEdge, rng.uniform(20, size - 20, nCrowded)])
+        stars = {"nSrc": len(xLoc), "xLoc": xLoc, "yLoc": yLoc, "fluxLevel": 2000, "seed": 1}
+        science, sources = makeTestImage(noiseLevel=1., noiseSeed=6, **stars, **kwargs)
+        matchedTemplate, _ = makeTestImage(noiseLevel=0.25, noiseSeed=7, **stars, **kwargs)
+        transientImage, transients = makeTestImage(
+            noiseLevel=0.1, noiseSeed=8, nSrc=4, fluxLevel=1000, seed=6,
+            xLoc=x0 + noDataWidth + np.array([40, 80, 120, 160]),
+            yLoc=y0 + np.array([60, 300, 120, 220]), **kwargs)
+        science.image += transientImage.image
+        matchedTemplate.image.array[:, :noDataWidth] = 0
+        difference = science.clone()
+        difference.maskedImage -= matchedTemplate.maskedImage
+        for exposure in (matchedTemplate, difference):
+            exposure.mask.array[:, :noDataWidth] |= exposure.mask.getPlaneBitMask("NO_DATA")
+        return science, matchedTemplate, difference, sources, transients, noDataWidth
+
+    def _check_no_data_interior(self, run):
+        """Check that clearing the ``NO_DATA`` interior before detection leaves
+        the diaSources unchanged.
+
+        Parameters
+        ----------
+        run : `~collections.abc.Callable`
+            Function that runs the detection task on the images; it is called
+            with the task, science, matched template, difference, and truth
+            catalog.
+        """
+        outputs = {}
+        for doClear in (False, True):
+            science, matchedTemplate, difference, sources, transients, noDataWidth = \
+                self._make_no_data_images()
+            task = self._setup_detection(doSkySources=False, doSubtractBackground=True,
+                                         raiseOnBadSubtractionRatio=False)
+            if not doClear:
+                task._clearNoDataInterior = mock.Mock(return_value=0)
+            detect = task.detection.run
+            with mock.patch.object(task.detection, "run", side_effect=detect) as mockDetect:
+                outputs[doClear] = run(task, science, matchedTemplate, difference, sources)
+            nCleared = task.metadata["nClearedNoDataPixels"]
+            if doClear:
+                self.assertGreater(nCleared, 0)
+            else:
+                self.assertEqual(nCleared, 0)
+            # Allow for the footprints growing into the cleared area.
+            interior = np.s_[:, :noDataWidth - 30]
+            self.assertEqual(mockDetect.call_count, 2)
+            for call in mockDetect.call_args_list:
+                mask = call.kwargs["exposure"].mask
+                detected = mask.array[interior] & mask.getPlaneBitMask(["DETECTED", "DETECTED_NEGATIVE"])
+                self.assertEqual(np.any(detected), not doClear)
+
+        cleared, reference = outputs[True].diaSources, outputs[False].diaSources
+        self.assertEqual(len(cleared), len(transients))
+        for transient in transients:
+            self._check_diaSource(cleared, transient, rtol=0.05)
+        self.assertFloatsAlmostEqual(cleared.getX(), reference.getX(), atol=1e-3)
+        self.assertFloatsAlmostEqual(cleared.getY(), reference.getY(), atol=1e-3)
+        # The detection mask must be unchanged where there is a template.
+        covered = np.s_[:, noDataWidth:]
+        masks = [outputs[key].subtractedMeasuredExposure.mask for key in (True, False)]
+        detected = [mask.array[covered] & mask.getPlaneBitMask(["DETECTED", "DETECTED_NEGATIVE"])
+                    for mask in masks]
+        np.testing.assert_array_equal(*detected)
+
 
 class DetectAndMeasureTest(DetectAndMeasureTestBase, lsst.utils.tests.TestCase):
     detectionTask = detectAndMeasure.DetectAndMeasureTask
@@ -700,6 +789,45 @@ class DetectAndMeasureTest(DetectAndMeasureTestBase, lsst.utils.tests.TestCase):
                         self._check_diaSource(transientSources, diaSource, refIds=refIds)
         _run_and_check_detections(setFlags=False)
         _run_and_check_detections(setFlags=True)
+
+    def test_clear_no_data_interior(self):
+        """Clearing the interior of ``NO_DATA`` regions should not change the
+        diaSources.
+        """
+        def run(task, science, matchedTemplate, difference, sources):
+            return task.run(science, matchedTemplate, difference, sources)
+        self._check_no_data_interior(run)
+
+    def test_clear_no_data_interior_pixels(self):
+        """Only pixels that can't affect detection outside of the ``NO_DATA``
+        regions should be cleared, including those next to the image edge.
+        """
+        psfSize = 2.
+        exposure, _ = makeTestImage(psfSize=psfSize, xSize=200, ySize=200)
+        noData = np.zeros(exposure.image.array.shape, dtype=bool)
+        noData[:, :100] = True
+        # Too narrow to have an interior.
+        noData[50:70, 100:] = True
+        exposure.mask.array[noData] |= exposure.mask.getPlaneBitMask("NO_DATA")
+        # The half width of the smoothing kernel, 3.5 sigma, plus the growth.
+        for nSigmaToGrow, margin in ((2.4, 7 + 5), (5, 7 + 10)):
+            with self.subTest(nSigmaToGrow=nSigmaToGrow):
+                config = self.detectionTask.ConfigClass()
+                config.detection.nSigmaToGrow = nSigmaToGrow
+                task = self.detectionTask(config=config)
+                expected = np.ones_like(exposure.image.array)
+                expected[:, :100 - margin] = 0
+                exposure.image.array[:] = 1
+                nCleared = task._clearNoDataInterior(exposure)
+                np.testing.assert_array_equal(exposure.image.array, expected)
+                self.assertEqual(nCleared, np.count_nonzero(expected == 0))
+
+        # The supplied mask should be used in place of that of the exposure.
+        exposure.image.array[:] = 1
+        mask = exposure.mask.clone()
+        exposure.mask.array[:] |= exposure.mask.getPlaneBitMask("NO_DATA")
+        task._clearNoDataInterior(exposure, mask=mask)
+        np.testing.assert_array_equal(exposure.image.array, expected)
 
     def test_fake_mask_plane_propagation(self):
         """Test that we have the mask planes related to fakes in diffim images.
@@ -1362,6 +1490,18 @@ class DetectAndMeasureScoreTest(DetectAndMeasureTestBase, lsst.utils.tests.TestC
                 self._check_diaSource(output.diaSources, transient, refIds=refIds, scale=scale)
         _run_and_check_detections(positive=True)
         _run_and_check_detections(positive=False)
+
+    def test_clear_no_data_interior(self):
+        """Clearing the interior of ``NO_DATA`` regions should not change the
+        diaSources.
+        """
+        subtractTask = subtractImages.AlardLuptonPreconvolveSubtractTask()
+
+        def run(task, science, matchedTemplate, difference, sources):
+            score = subtractTask._convolveExposure(difference, science.psf.getKernel(),
+                                                   subtractTask.convolutionControl)
+            return task.run(science, matchedTemplate, difference, score, sources)
+        self._check_no_data_interior(run)
 
     def test_background_detection_mask_not_kept(self):
         """The detection masks of the difference image should match those of
