@@ -27,10 +27,13 @@ import unittest
 
 import numpy as np
 
+import lsst.geom
 import lsst.utils.tests
 import lsst.afw.detection as afwDetection
+import lsst.afw.geom as afwGeom
+import lsst.afw.image as afwImage
 import lsst.afw.table as afwTable
-from lsst.ip.diffim.dipoleFitTask import (DipoleFitAlgorithm, DipoleFitTask)
+from lsst.ip.diffim.dipoleFitTask import (DipoleFitAlgorithm, DipoleFitTask, DipoleModel)
 import utils
 
 
@@ -129,6 +132,58 @@ class DipoleFitTest(lsst.utils.tests.TestCase):
             self.assertLess(s.getFootprint().getPeaks()[0].getPeakValue(), 0)
 
         self._checkAlgorithmOutput(dipoleTestImage, catalog)
+
+    def testDipoleAlgorithmPixelBoundary(self):
+        """Test that the centroid errors do not depend on where the lobes are
+        relative to the boundary between two pixels.
+
+        The PSF image moves by a whole pixel at the boundary, so derivatives
+        of the model must not be calculated from positions on both sides.
+        """
+        rng = np.random.default_rng(5)
+        flux = 2500.
+        bbox = lsst.geom.Box2I(lsst.geom.Point2I(10, 20), lsst.geom.Extent2I(40, 36))
+        psf = afwDetection.GaussianPsf(17, 17, 2.0)
+        # The noise must be low enough for the fitted positions to follow the
+        # shifts.
+        noise = rng.normal(0, 1e-3, (2, bbox.height, bbox.width))
+
+        schema = afwTable.SourceTable.makeMinimalSchema()
+        source = afwTable.SourceCatalog(schema).addNew()
+        footprint = afwDetection.Footprint(afwGeom.SpanSet(bbox))
+        footprint.addPeak(32, 40, 100.)
+        footprint.addPeak(28, 36, -100.)
+        source.setFootprint(footprint)
+
+        errors = []
+        for shift in np.linspace(-1e-4, 1e-4, 21):
+            # All coordinates of both lobes are half-integers without a shift.
+            posCentroid = lsst.geom.Point2D(32.5 + shift, 40.5 + shift)
+            negCentroid = lsst.geom.Point2D(28.5 + shift, 36.5 + shift)
+            images = []
+            for centroid, lobeNoise in zip((posCentroid, negCentroid), noise):
+                exposure = afwImage.ExposureF(bbox)
+                exposure.setPsf(psf)
+                exposure.image = DipoleModel().makeStarModel(bbox, psf, centroid.x, centroid.y, flux)
+                exposure.image.array += lobeNoise
+                exposure.variance.array[:] = 1e-6
+                images.append(exposure)
+            diffim = images[0].clone()
+            diffim.image -= images[1].image
+
+            result, _ = DipoleFitAlgorithm(diffim, *images).fitDipole(
+                source, rel_weight=0.5, fitBackground=0, separateNegParams=False)
+            self.assertPairsAlmostEqual(result.posCentroid.getCentroid(), posCentroid, maxDiff=5e-5)
+            self.assertPairsAlmostEqual(result.negCentroid.getCentroid(), negCentroid, maxDiff=5e-5)
+            # The errors are scaled by the scatter of the residuals, which is
+            # larger if the fitted and true positions are on different sides
+            # of the boundary because the noise is so low.
+            errors.append(np.array([result.posCentroid.xErr, result.posCentroid.yErr,
+                                    result.negCentroid.xErr, result.negCentroid.yErr,
+                                    result.centroid.xErr, result.centroid.yErr])/np.sqrt(result.redChi2))
+        errors = np.array(errors)
+        self.assertFloatsAlmostEqual(errors, np.broadcast_to(np.median(errors, axis=0), errors.shape),
+                                     rtol=0.05)
 
     def _checkAlgorithmOutput(self, dipoleTestImage, catalog):
         """Fit each dipole in ``catalog`` and compare the resulting
@@ -404,6 +459,98 @@ class DipoleFitTest(lsst.utils.tests.TestCase):
         sources = self._runDetection(dipoleTestImage, maxFootprintArea=500)
 
         self.assertTrue(np.all(sources["ip_diffim_DipoleFit_flag"]))
+
+
+class DipoleModelTest(lsst.utils.tests.TestCase):
+    """Test the model that is fit to dipoles.
+    """
+
+    def setUp(self):
+        self.sigma = 2.0
+        self.bbox = lsst.geom.Box2I(lsst.geom.Point2I(10, 20), lsst.geom.Extent2I(40, 36))
+        self.footprint = afwDetection.Footprint(afwGeom.SpanSet(self.bbox))
+        self.model = DipoleModel()
+        self.grid = self.model._generateXYGrid(self.bbox)
+
+    def makeLobe(self, xcen, ycen):
+        """Calculate a lobe with unit flux and its derivatives analytically.
+
+        Parameters
+        ----------
+        xcen, ycen : `float`
+            Centroid of the lobe.
+
+        Returns
+        -------
+        lobe, dx, dy : `numpy.ndarray`
+            Image of the lobe and its derivatives with respect to ``xcen`` and
+            ``ycen``.
+        """
+        y, x = np.mgrid[self.bbox.beginY:self.bbox.endY, self.bbox.beginX:self.bbox.endX]
+        lobe = np.exp(-0.5*((x - xcen)**2 + (y - ycen)**2)/self.sigma**2)/(2*np.pi*self.sigma**2)
+        return lobe, lobe*(x - xcen)/self.sigma**2, lobe*(y - ycen)/self.sigma**2
+
+    def checkJacobian(self, xcenPos, ycenPos, xcenNeg, ycenNeg, size, rtol):
+        """Compare the derivatives of the model with analytic ones.
+
+        Parameters
+        ----------
+        xcenPos, ycenPos, xcenNeg, ycenNeg : `float`
+            Centroids of the lobes.
+        size : `int`
+            Width and height of the PSF image.
+        rtol : `float`
+            Tolerance relative to the maximum of each derivative.
+        """
+        psf = afwDetection.GaussianPsf(size, size, self.sigma)
+        centroids = dict(xcenPos=xcenPos, ycenPos=ycenPos, xcenNeg=xcenNeg, ycenNeg=ycenNeg)
+        pos, posDx, posDy = self.makeLobe(xcenPos, ycenPos)
+        neg, negDx, negDy = self.makeLobe(xcenNeg, ycenNeg)
+        zero = np.zeros_like(pos)
+        one = np.ones_like(pos)
+        # The gradients of the background are the coordinates that multiply
+        # each of its parameters.
+        gradX = self.model.makeBackgroundModel(self.grid, (0., 1., 0.))
+        gradY = self.model.makeBackgroundModel(self.grid, (0., 0., 1.))
+
+        # Derivatives of the positive and negative lobes; the first plane of
+        # the model is the difference between them.
+        shared = dict(flux=(pos, neg),
+                      xcenPos=(2500*posDx, zero), ycenPos=(2500*posDy, zero),
+                      xcenNeg=(zero, 2500*negDx), ycenNeg=(zero, 2500*negDy))
+        separate = shared | dict(flux=(pos, zero), fluxNeg=(zero, neg),
+                                 xcenNeg=(zero, 2000*negDx), ycenNeg=(zero, 2000*negDy))
+        background = dict(b=(one, one), x1=(gradX, gradX), y1=(gradY, gradY))
+        separateBackground = dict(b=(one, zero), x1=(gradX, zero), y1=(gradY, zero),
+                                  bNeg=(zero, one), x1Neg=(zero, gradX), y1Neg=(zero, gradY))
+        values = dict(flux=2500., fluxNeg=2000., b=100., x1=3., y1=5., bNeg=90., x1Neg=2., y1Neg=4.)
+
+        for expected in (shared, separate, shared | background, separate | separateBackground):
+            params = {name: centroids[name] if name in centroids else values[name] for name in expected}
+            for rel_weight in (0., 0.5):
+                jacobian = self.model.makeJacobian(self.grid, params, psf=psf, rel_weight=rel_weight,
+                                                   footprint=self.footprint)
+                self.assertEqual(list(jacobian), list(params))
+                for name, (dPos, dNeg) in expected.items():
+                    planes = np.array([dPos - dNeg, dPos, dNeg]) if rel_weight > 0 else dPos - dNeg
+                    with self.subTest(centroids=centroids, params=list(params), name=name,
+                                      rel_weight=rel_weight, size=size):
+                        self.assertFloatsAlmostEqual(jacobian[name], planes,
+                                                     atol=rtol*np.abs(planes).max(), rtol=None)
+
+    def testJacobian(self):
+        """Test the derivatives for lobes inside a pixel, at the boundary
+        between pixels, and just below and above it.
+        """
+        # The interpolation used to shift the PSF image limits the agreement
+        # with analytic derivatives. The lobes are negligible at the edge of
+        # the larger PSF image. They are not at the edge of the smaller one,
+        # which adds a jump to the model at the boundary, and differences from
+        # the lobes used for comparison because those are not truncated.
+        for size, rtol in ((35, 0.03), (13, 0.1)):
+            self.checkJacobian(32.3, 40.1, 28.2, 36.7, size, rtol)
+            for shift in (0., -1e-6, 1e-6):
+                self.checkJacobian(32.5 + shift, 40.5 + shift, 28.5 + shift, 36.5 + shift, size, rtol)
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):
