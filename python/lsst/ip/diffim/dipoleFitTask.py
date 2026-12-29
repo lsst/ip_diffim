@@ -487,6 +487,96 @@ class DipoleModel:
 
         return zout
 
+    def makeJacobian(self, x, params, **kwargs):
+        """Calculate the derivatives of the dipole model.
+
+        Parameters
+        ----------
+        x : `numpy.array`
+            Grid on which to compute the background gradient model, as for
+            `makeModel`.
+        params : `dict` [`str`, `float`]
+            Values of the parameters of `makeModel` that are used by the
+            model. This must include the flux and all of the centroids.
+        **kwargs : `dict` [`str`]
+            Keyword arguments required by `makeModel`.
+
+        Returns
+        -------
+        jacobian : `dict` [`str`, `numpy.array`]
+            Derivative of the output of `makeModel` with respect to each of
+            ``params``, in the same order.
+        """
+        lobes = (("xcenPos", "ycenPos"), ("xcenNeg", "ycenNeg"))
+        centroids = {name: params[name] for lobe in lobes for name in lobe}
+        fluxes = {name: params[name] for name in ("flux", "fluxNeg") if name in params}
+        linear = [name for name in params if name not in centroids]
+
+        jacobian = {}
+        for lobe in lobes:
+            position = geom.Point2D(*(centroids[name] for name in lobe))
+            for axis, name in enumerate(lobe):
+                lower, upper = self._getCentroidInterval(kwargs["psf"], position, axis)
+                # Omit the background terms from makeModel, since they do not
+                # depend on the centroid and will cancel out in the difference.
+                derivative = self.makeModel(x, **fluxes, **(centroids | {name: upper}), **kwargs)
+                derivative = derivative.astype(np.float64)
+                derivative -= self.makeModel(x, **fluxes, **(centroids | {name: lower}), **kwargs)
+                derivative /= upper - lower
+                jacobian[name] = derivative
+
+        for name in linear:
+            # The model is a linear combination of the terms that these
+            # parameters multiply, so each derivative is the term itself.
+            unit = {other: float(other == name) for other in linear}
+            jacobian[name] = self.makeModel(x, **centroids, **unit, **kwargs).astype(np.float64)
+
+        # The order matters because lmfit identifies the parameters by it.
+        return {name: jacobian[name] for name in params}
+
+    @staticmethod
+    def _getCentroidInterval(psf, position, axis, step=1e-3):
+        """Find the interval over which to calculate the derivative of a lobe
+        with respect to one of the coordinates of its centroid.
+
+        The PSF image has a finite size, and its bounding box moves by a whole
+        pixel when the position crosses the boundary between two pixels. That
+        adds and removes pixels at the edges, which is a jump in the model that
+        would dominate a finite difference across the boundary, no matter how
+        faint those pixels are. The interval therefore never includes one.
+
+        Parameters
+        ----------
+        psf : `lsst.afw.detection.Psf`
+            PSF model used to generate the lobe.
+        position : `lsst.geom.Point2D`
+            Centroid of the lobe.
+        axis : `int`
+            Coordinate to vary; 0 for x and 1 for y.
+        step : `float`, optional
+            Maximum distance from ``position`` to either end of the interval
+            (pixels).  The default is small compared to any PSF, but large
+            enough for the precision of the images.
+
+        Returns
+        -------
+        lower, upper : `float`
+            Ends of the interval, one of which can be the given position.
+        """
+        def getBBox(value):
+            shifted = geom.Point2D(position)
+            shifted[axis] = value
+            return psf.computeImageBBox(shifted)
+
+        center = position[axis]
+        lower, upper = center - step, center + step
+        bbox = getBBox(center)
+        if getBBox(upper) != bbox:
+            upper = center
+        elif getBBox(lower) != bbox:
+            lower = center
+        return lower, upper
+
 
 class DipoleFitAlgorithm:
     """Fit a dipole model using an image difference.
@@ -625,6 +715,14 @@ class DipoleFitAlgorithm:
                                       b=b, x1=x1, y1=y1, xy=xy, x2=x2, y2=y2,
                                       bNeg=bNeg, x1Neg=x1Neg, y1Neg=y1Neg, xyNeg=xyNeg,
                                       x2Neg=x2Neg, y2Neg=y2Neg, **kwargs)
+
+        def dipoleJacobianFunctor(params, data, weights, x, modelObj, **kwargs):
+            """Calculate the derivatives of the residuals that are minimized
+            by `lmfit`, which are ``(data - model)*weights``, with one row for
+            each of the parameters.
+            """
+            jacobian = modelObj.makeJacobian(x, params.valuesdict(), **kwargs)
+            return np.array([-(derivative*weights).ravel() for derivative in jacobian.values()])
 
         dipoleModel = DipoleModel()
 
@@ -781,8 +879,9 @@ class DipoleFitAlgorithm:
                               verbose=verbose,
                               # see scipy docs for the meaning of these keywords
                               fit_kws={'ftol': tol, 'xtol': tol, 'gtol': tol,
-                                       # Our model is float32 internally, so we need a larger epsfcn.
-                                       'epsfcn': 1e-8},
+                                       # The model has jumps, so the default finite differences
+                                       # are not reliable.
+                                       'Dfun': dipoleJacobianFunctor, 'col_deriv': True},
                               psf=self.diffim.getPsf(),  # hereon: kwargs that get passed to makeModel()
                               rel_weight=rel_weight,
                               footprint=fp,
