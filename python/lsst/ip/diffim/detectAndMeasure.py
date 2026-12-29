@@ -23,6 +23,7 @@ import dataclasses
 import numpy as np
 import requests
 import os
+from scipy import ndimage
 
 
 import lsst.afw.detection as afwDetection
@@ -822,6 +823,11 @@ class DetectAndMeasureTask(lsst.pipe.base.PipelineTask):
         if self.config.doFindCosmicRays:
             self.findAndMaskCosmicRays(difference)
 
+        # Sources cut by the edge of the cleared area can look like cosmic
+        # rays, so this must follow findAndMaskCosmicRays.
+        nCleared = self._clearNoDataInterior(difference)
+        self._recordClearedPixels(nCleared)
+
         # Don't use the idFactory until after deblend+merge, so that we aren't
         # generating ids that just get thrown away (footprint merge doesn't
         # know about past ids).
@@ -880,6 +886,51 @@ class DetectAndMeasureTask(lsst.pipe.base.PipelineTask):
                 mask.addMaskPlane(mp)
         mask &= ~mask.getPlaneBitMask(self.config.clearMaskPlanes)
 
+    def _clearNoDataInterior(self, exposure, mask=None):
+        """Zero an image inside ``NO_DATA`` regions, except near their edges.
+
+        Parameters
+        ----------
+        exposure : `lsst.afw.image.ExposureF`
+            Exposure to clear. The image plane is modified in place.
+        mask : `lsst.afw.image.Mask`, optional
+            Mask used to find the ``NO_DATA`` pixels, with the same bounding
+            box as ``exposure``. Defaults to the mask of ``exposure``.
+
+        Returns
+        -------
+        nCleared : `int`
+            Number of pixels that were set to zero.
+        """
+        if mask is None:
+            mask = exposure.mask
+        noData = (mask.array & mask.getPlaneBitMask("NO_DATA")) > 0
+        if not noData.any():
+            return 0
+        sigma = exposure.psf.computeShape(exposure.psf.getAveragePosition()).getDeterminantRadius()
+        # Clearing a pixel changes the smoothed image within half the width of
+        # the smoothing kernel, and detected footprints are then grown. With
+        # this margin neither can reach pixels outside of NO_DATA.
+        margin = (self.detection.calculateKernelSize(sigma)//2
+                  + int(self.detection.config.nSigmaToGrow*sigma + 0.5))
+        # The "nearest" mode clears regions up to the edge of the image.
+        interior = ndimage.minimum_filter(noData.astype(np.uint8), size=2*margin + 1, mode="nearest") > 0
+        exposure.image.array[interior] = 0
+        return np.count_nonzero(interior)
+
+    def _recordClearedPixels(self, nCleared):
+        """Log the number of ``NO_DATA`` pixels that were cleared before the
+        final detection, and add it to the task metadata.
+
+        Parameters
+        ----------
+        nCleared : `int`
+            Number of pixels that were set to zero.
+        """
+        self.metadata["nClearedNoDataPixels"] = nCleared
+        if nCleared > 0:
+            self.log.info("Cleared %d NO_DATA pixels before detection.", nCleared)
+
     def _fitAndSubtractBackground(self, differenceExposure, scoreExposure=None):
         """Fit the final background to ``differenceExposure``.
 
@@ -923,6 +974,7 @@ class DetectAndMeasureTask(lsst.pipe.base.PipelineTask):
             detectionExposure = scoreExposure.clone()
             detectionExposure.image -= background.getImage()
             doSmooth = False
+        self._clearNoDataInterior(detectionExposure, mask=differenceExposure.mask)
         table = afwTable.SourceTable.make(self.schema)
         self.detection.run(
             table=table,
@@ -1836,6 +1888,11 @@ class DetectAndMeasureScoreTask(DetectAndMeasureTask):
             # mask is propagated to the score image used for detection.
             self.findAndMaskCosmicRays(difference)
             scoreExposure.mask.array |= difference.mask.array
+
+        # Sources cut by the edge of the cleared area can look like cosmic
+        # rays, so this must follow findAndMaskCosmicRays.
+        nCleared = self._clearNoDataInterior(scoreExposure, mask=difference.mask)
+        self._recordClearedPixels(nCleared)
 
         # Don't use the idFactory until after deblend+merge, so that we aren't
         # generating ids that just get thrown away (footprint merge doesn't
