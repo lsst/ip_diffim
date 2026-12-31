@@ -518,6 +518,12 @@ class DetectAndMeasureConfig(pipeBase.PipelineTaskConfig,
         # The trail model is a line convolved with a Gaussian PSF, so its flux
         # misses the PSF wings like a Gaussian flux does.
         self.applyApCorr.proxies = {"ext_trailedSources_Veres": "base_GaussianFlux"}
+        # Replace neighboring sources with noise while measuring each diaSource.
+        # Important when deblending so that the deblended diaSource flux
+        # measurements are unbiased. Note that this deblending merely divides
+        # the diaSource footprints - it does not fit fractional flux from
+        # overlapping diaSources in contaminated pixels.
+        self.measurement.doReplaceWithNoise = True
         self.forcedMeasurement.plugins = ["base_TransformedCentroid", "base_PsfFlux"]
         self.forcedMeasurement.copyColumns = {
             "id": "objectId", "parent": "parentObjectId", "coord_ra": "coord_ra", "coord_dec": "coord_dec"}
@@ -1099,6 +1105,10 @@ class DetectAndMeasureTask(lsst.pipe.base.PipelineTask):
         if self.config.doSkySources:
             self.addSkySources(initialDiaSources, difference.mask, difference.info.id)
 
+        # A rejected detection may share its detected footprint with a
+        # deblended diaSource, so it is still replaced with noise while the
+        # diaSources are measured.
+        footprints = self.measurement.getFootprintsFromCatalog(initialDiaSources)
         if self.config.doRejectBadMaskPlaneDetections:
             # Save time by rejecting peaks on bad mask planes prior to
             # measurement.
@@ -1107,7 +1117,8 @@ class DetectAndMeasureTask(lsst.pipe.base.PipelineTask):
         if not initialDiaSources.isContiguous():
             initialDiaSources = initialDiaSources.copy(deep=True)
 
-        self.measureDiaSources(initialDiaSources, science, difference, matchedTemplate)
+        self.measureDiaSources(initialDiaSources, science, difference, matchedTemplate,
+                               footprints=footprints)
 
         # Remove unphysical diaSources per config.badSourceFlags
         diaSources = self._removeBadSources(initialDiaSources)
@@ -1397,7 +1408,7 @@ class DetectAndMeasureTask(lsst.pipe.base.PipelineTask):
         skySourceFootprints = subtask.run(mask=mask, seed=seed, catalog=diaSources)
         self.metadata[f"n_{subtask.getName()}"] = len(skySourceFootprints)
 
-    def measureDiaSources(self, diaSources, science, difference, matchedTemplate):
+    def measureDiaSources(self, diaSources, science, difference, matchedTemplate, footprints=None):
         """Use (matched) template and science image to constrain dipole fitting.
 
         Parameters
@@ -1411,13 +1422,19 @@ class DetectAndMeasureTask(lsst.pipe.base.PipelineTask):
         matchedTemplate : `lsst.afw.image.ExposureF`
             Warped and PSF-matched template that was used produce the
             difference image.
+        footprints : `dict`, optional
+            Footprints to replace with noise while measuring, keyed by source
+            ID, in place of those of ``diaSources``; see
+            `lsst.meas.base.SingleFrameMeasurementTask.run`.
         """
         # Ensure that the required mask planes are present
         for mp in self.config.measurement.plugins["base_PixelFlags"].masksFpAnywhere:
             difference.mask.addMaskPlane(mp)
         # Note that this may not be correct if we convolved the science image.
         # In the future we may wish to persist the matchedScience image.
-        self.measurement.run(diaSources, difference, science, matchedTemplate)
+        # The exposure ID seeds the noise that replaces neighboring sources.
+        self.measurement.run(diaSources, difference, science, matchedTemplate,
+                             exposureId=difference.info.id, footprints=footprints)
         if self.config.doApCorr:
             apCorrMap = difference.getInfo().getApCorrMap()
             if apCorrMap is None:
@@ -1449,7 +1466,7 @@ class DetectAndMeasureTask(lsst.pipe.base.PipelineTask):
         # Run forced psf photometry on the image at the diaSource locations.
         # Copy the measured flux and error into the diaSource.
         forcedSources = self.forcedMeasurement.generateMeasCat(image, diaSources, wcs)
-        self.forcedMeasurement.run(forcedSources, image, diaSources, wcs)
+        self.forcedMeasurement.run(forcedSources, image, diaSources, wcs, exposureId=image.info.id)
         if self.config.doApCorr and apCorrMap is not None:
             self.applyForcedApCorr.run(catalog=forcedSources, apCorrMap=apCorrMap)
 
