@@ -301,6 +301,30 @@ class DetectAndMeasureTest(DetectAndMeasureTestBase, lsst.utils.tests.TestCase):
         for source in sources:
             self._check_diaSource(output.diaSources, source, refIds=refIds)
 
+    def test_bad_pixel_metrics(self):
+        """Test the counts of good and bad pixels in the metadata.
+        """
+        kwargs = {"seed": 1, "psfSize": 2.4, "fluxLevel": 500}
+        science, sources = makeTestImage(noiseLevel=1., noiseSeed=6, **kwargs)
+        science.getInfo().setVisitInfo(makeVisitInfo())
+        matchedTemplate, _ = makeTestImage(noiseLevel=0.25, noiseSeed=7, **kwargs)
+        difference = science.clone()
+        difference.mask.array[:10, :] |= difference.mask.getPlaneBitMask("BAD")
+        difference.mask.array[:, :20] |= difference.mask.getPlaneBitMask("NO_DATA")
+
+        detectionTask = self._setup_detection(badSubtractionRatioThreshold=1., doSkySources=False)
+        output = detectionTask.run(science, matchedTemplate, difference, sources)
+
+        mask = output.subtractedMeasuredExposure.mask
+        bad = (mask.array & mask.getPlaneBitMask(detectionTask.config.badMaskPlanes)) != 0
+        detected = (mask.array & mask.getPlaneBitMask("DETECTED")) != 0
+        height, width = mask.array.shape
+        self.assertGreaterEqual(bad.sum(), 10*width + 20*(height - 10))
+        self.assertEqual(detectionTask.metadata["nBadPixels"], bad.sum())
+        self.assertEqual(detectionTask.metadata["nGoodPixels"], (~bad).sum())
+        self.assertEqual(detectionTask.metadata["nPixelsDetectedPositive"], detected.sum())
+        self.assertEqual(detectionTask.metadata["nBadPixelsDetectedPositive"], (detected & bad).sum())
+
     def test_raise_bad_psf(self):
         """Detection should raise if the PSF width is NaN
         """

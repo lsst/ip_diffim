@@ -457,9 +457,9 @@ class GetTemplateConfig(
     )
 
     def setDefaults(self):
-        # Use a smaller cache: per SeparableKernel.computeCache, this should
-        # give a warping error of a fraction of a count (these must match).
-        self.warp.cacheSize = 100000
+        # Compute the warping kernel exactly at each position. This is faster
+        # than looking it up in a large cache (these must match).
+        self.warp.cacheSize = 0
         self.coaddPsf.cacheSize = self.warp.cacheSize
         # The WCS for LSST should be smoothly varying, so we can use a longer
         # interpolation length for WCS evaluations.

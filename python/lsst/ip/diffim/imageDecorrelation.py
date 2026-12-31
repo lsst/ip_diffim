@@ -21,6 +21,7 @@
 #
 
 import numpy as np
+import scipy.fft
 
 import lsst.afw.image as afwImage
 import lsst.afw.math as afwMath
@@ -329,9 +330,11 @@ class DecorrelateALKernelTask(pipeBase.Task):
 
         Notes
         -----
-        For each dimension, gets the smallest even number greater than or equal to
+        For each dimension, gets an even number greater than or equal to
         `N1+N2-1` where `N1` and `N2` are the two largest values.
-        In case of only one shape given, rounds up to even each dimension value.
+        In case of only one shape given, rounds up each dimension value.
+        The number is the smallest one with small prime factors only, because
+        the time of a transform grows with the size of the factors.
         """
         S = np.array(shapes, dtype=int)
         if len(shapes) > 2:
@@ -341,8 +344,10 @@ class DecorrelateALKernelTask(pipeBase.Task):
             commonShape = np.sum(S, axis=0) - 1
         else:
             commonShape = S[0]
-        commonShape[commonShape % 2 != 0] += 1
-        self.freqSpaceShape = tuple(commonShape)
+        # The last axis is the one that is halved in transforms of real arrays.
+        lastAxis = len(commonShape) - 1
+        self.freqSpaceShape = tuple(2*scipy.fft.next_fast_len(int(n + 1)//2, real=(axis == lastAxis))
+                                    for axis, n in enumerate(commonShape))
         self.log.info("Common frequency space shape %s", self.freqSpaceShape)
 
     @staticmethod
@@ -393,6 +398,39 @@ class DecorrelateALKernelTask(pipeBase.Task):
         R[-firstHalves[0]:, :secondHalves[1]] = A[:firstHalves[0], -secondHalves[1]:]
         return R
 
+    def _transform(self, array):
+        """Calculate the Fourier transform of a real array.
+
+        Parameters
+        ----------
+        array : `numpy.ndarray` of `float`
+            An array with the origin at the center.
+
+        Returns
+        -------
+        transform : `numpy.ndarray` of `complex`
+            The transform for the frequencies of the last axis that are not
+            negative. The others are the complex conjugates of these. Shape is
+            ``(self.freqSpaceShape[0], self.freqSpaceShape[1]//2 + 1)``.
+        """
+        return scipy.fft.rfft2(self.padCenterOriginArray(array, self.freqSpaceShape))
+
+    def _inverseTransform(self, transform):
+        """Calculate a real array from its Fourier transform.
+
+        Parameters
+        ----------
+        transform : `numpy.ndarray`
+            The transform, with the shape that `_transform` returns.
+
+        Returns
+        -------
+        array : `numpy.ndarray` of `float`
+            The array with the origin in the corner. Shape is
+            `self.freqSpaceShape`.
+        """
+        return scipy.fft.irfft2(transform, s=self.freqSpaceShape)
+
     def computeDiffimCorrection(self, kappa, svar, tvar):
         """Compute the Lupton decorrelation post-convolution kernel for decorrelating an
         image difference, based on the PSF-matching kernel.
@@ -410,12 +448,13 @@ class DecorrelateALKernelTask(pipeBase.Task):
         -------
         corrft : `numpy.ndarray` of `float`
             The frequency space representation of the correction. The array is real (dtype float).
-            Shape is `self.freqSpaceShape`.
+            It holds the frequencies of the last axis that are not negative,
+            with a shape of ``(self.freqSpaceShape[0], self.freqSpaceShape[1]//2 + 1)``.
 
         cnft, crft : `numpy.ndarray` of `complex`
             The overall convolution (pre-conv, PSF matching, noise correction) kernel
             for the science and template images, respectively for the variance plane
-            calculations. These are intermediate results in frequency space.
+            calculations. These are intermediate results in frequency space, with the shape of ``corrft``.
 
         Notes
         -----
@@ -423,8 +462,7 @@ class DecorrelateALKernelTask(pipeBase.Task):
         This should be a plausible value.
         """
         kSum = np.sum(kappa)  # We scale the decorrelation to preserve fluxes
-        kappa = self.padCenterOriginArray(kappa, self.freqSpaceShape)
-        kft = np.fft.fft2(kappa)
+        kft = self._transform(kappa)
         kftAbsSq = np.real(np.conj(kft) * kft)
 
         denom = svar + tvar * kftAbsSq
@@ -452,11 +490,12 @@ class DecorrelateALKernelTask(pipeBase.Task):
         -------
         corrft : `numpy.ndarray` of `float`
             The frequency space representation of the correction. The array is real (dtype float).
-            Shape is `self.freqSpaceShape`.
+            It holds the frequencies of the last axis that are not negative,
+            with a shape of ``(self.freqSpaceShape[0], self.freqSpaceShape[1]//2 + 1)``.
         cnft, crft : `numpy.ndarray` of `complex`
             The overall convolution (pre-conv, PSF matching, noise correction) kernel
             for the science and template images, respectively for the variance plane
-            calculations. These are intermediate results in frequency space.
+            calculations. These are intermediate results in frequency space, with the shape of ``corrft``.
 
         Notes
         -----
@@ -467,10 +506,8 @@ class DecorrelateALKernelTask(pipeBase.Task):
 
         """
         kSum = np.sum(kappa)
-        kappa = self.padCenterOriginArray(kappa, self.freqSpaceShape)
-        kft = np.fft.fft2(kappa)
-        preConvArr = self.padCenterOriginArray(preConvArr, self.freqSpaceShape)
-        preFt = np.fft.fft2(preConvArr)
+        kft = self._transform(kappa)
+        preFt = self._transform(preConvArr)
         preFtAbsSq = np.real(np.conj(preFt) * preFt)
         kftAbsSq = np.real(np.conj(kft) * kft)
         # Avoid zero division, though we don't normally approach `tiny`.
@@ -514,8 +551,16 @@ class DecorrelateALKernelTask(pipeBase.Task):
         -----
         See DMTN-179 Section 5 about the variance plane calculations.
         """
-        w1 = np.sum(np.real(np.conj(c1ft)*c1ft)) / c1ft.size
-        w2 = np.sum(np.real(np.conj(c2ft)*c2ft)) / c2ft.size
+        def meanSquare(cft):
+            """Average abs(c)^2 over all frequencies."""
+            columns = np.sum(np.real(np.conj(cft)*cft), axis=0)
+            # The length of the last axis is even. The first and the last
+            # column stand for themselves, all others for two columns.
+            total = 2*np.sum(columns) - columns[0] - columns[-1]
+            return total/(cft.shape[0]*2*(cft.shape[1] - 1))
+
+        w1 = meanSquare(c1ft)
+        w2 = meanSquare(c2ft)
         # w1, w2: the frequency space sum of abs(c1)^2 is the same as in image
         # space.
         return vplane1*w1 + vplane2*w2
@@ -550,8 +595,8 @@ class DecorrelateALKernelTask(pipeBase.Task):
 
         Infs and NaNs are allowed and kept in the returned array.
         """
-        D = np.real(np.fft.ifft2(c1ft))
-        c1SqFt = np.fft.fft2(D*D)
+        D = self._inverseTransform(c1ft)
+        c1SqFt = scipy.fft.rfft2(D*D)
 
         v1shape = vplane1.shape
         filtInf = np.isinf(vplane1)
@@ -559,22 +604,20 @@ class DecorrelateALKernelTask(pipeBase.Task):
         # This copy could be eliminated if inf/nan handling were go into padCenterOriginArray
         vplane1 = np.copy(vplane1)
         vplane1[filtInf | filtNan] = varMean1
-        D = self.padCenterOriginArray(vplane1, self.freqSpaceShape)
-        v1 = np.real(np.fft.ifft2(np.fft.fft2(D) * c1SqFt))
+        v1 = self._inverseTransform(self._transform(vplane1) * c1SqFt)
         v1 = self.padCenterOriginArray(v1, v1shape, useInverse=True)
         v1[filtNan] = np.nan
         v1[filtInf] = np.inf
 
-        D = np.real(np.fft.ifft2(c2ft))
-        c2SqFt = np.fft.fft2(D*D)
+        D = self._inverseTransform(c2ft)
+        c2SqFt = scipy.fft.rfft2(D*D)
 
         v2shape = vplane2.shape
         filtInf = np.isinf(vplane2)
         filtNan = np.isnan(vplane2)
         vplane2 = np.copy(vplane2)
         vplane2[filtInf | filtNan] = varMean2
-        D = self.padCenterOriginArray(vplane2, self.freqSpaceShape)
-        v2 = np.real(np.fft.ifft2(np.fft.fft2(D) * c2SqFt))
+        v2 = self._inverseTransform(self._transform(vplane2) * c2SqFt)
         v2 = self.padCenterOriginArray(v2, v2shape, useInverse=True)
         v2[filtNan] = np.nan
         v2[filtInf] = np.inf
@@ -588,7 +631,7 @@ class DecorrelateALKernelTask(pipeBase.Task):
         ----------
         corrft : `numpy.ndarray`
             The frequency space representation of the correction calculated by
-            `computeCorrection`. Shape must be `self.freqSpaceShape`.
+            `computeDiffimCorrection` or `computeScoreCorrection`.
         psfOld : `numpy.ndarray`
             The psf of the difference image to be corrected.
 
@@ -603,11 +646,9 @@ class DecorrelateALKernelTask(pipeBase.Task):
         meaningfully fit to the same size as the original one.
         """
         psfShape = psfOld.shape
-        psfNew = self.padCenterOriginArray(psfOld, self.freqSpaceShape)
-        psfNew = np.fft.fft2(psfNew)
+        psfNew = self._transform(psfOld)
         psfNew *= corrft
-        psfNew = np.fft.ifft2(psfNew)
-        psfNew = psfNew.real
+        psfNew = self._inverseTransform(psfNew)
         psfNew = self.padCenterOriginArray(psfNew, psfShape, useInverse=True)
         psfNew = psfNew/psfNew.sum()
 
@@ -624,7 +665,7 @@ class DecorrelateALKernelTask(pipeBase.Task):
         ----------
         corrft : `numpy.ndarray`
             The frequency space representation of the correction calculated by
-            `computeCorrection`. Shape must be `self.freqSpaceShape`.
+            `computeDiffimCorrection` or `computeScoreCorrection`.
         imgOld : `numpy.ndarray`
             The difference image to be corrected.
 
@@ -639,11 +680,9 @@ class DecorrelateALKernelTask(pipeBase.Task):
         filtNan = np.isnan(imgNew)
         imgNew[filtInf] = np.nan
         imgNew[filtInf | filtNan] = np.nanmean(imgNew)
-        imgNew = self.padCenterOriginArray(imgNew, self.freqSpaceShape)
-        imgNew = np.fft.fft2(imgNew)
+        imgNew = self._transform(imgNew)
         imgNew *= corrft
-        imgNew = np.fft.ifft2(imgNew)
-        imgNew = imgNew.real
+        imgNew = self._inverseTransform(imgNew)
         imgNew = self.padCenterOriginArray(imgNew, expShape, useInverse=True)
         imgNew[filtNan] = np.nan
         imgNew[filtInf] = np.inf

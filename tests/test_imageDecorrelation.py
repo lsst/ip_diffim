@@ -547,6 +547,107 @@ class DiffimCorrectionTest(lsst.utils.tests.TestCase):
         self._testDiffimCorrection_spatialTask(svar=0.08, tvar=0.04)
 
 
+class DecorrelationTransformTestCase(lsst.utils.tests.TestCase):
+    """Test the calculations in frequency space against transforms of the full
+    complex plane.
+    """
+
+    def setUp(self):
+        self.rng = np.random.default_rng(12)
+        y, x = np.mgrid[-10:11, -10:11]
+        # A kernel without symmetry.
+        self.kappa = np.exp(-0.5*((x - 1.5)**2 + (y + 0.7)**2)/2.0**2)
+        self.kappa -= 0.3*np.exp(-0.5*((x + 2)**2 + y**2)/3.0**2)
+        self.kappa *= 1.2/self.kappa.sum()
+        self.preConv = np.exp(-0.5*((x - 0.3)**2 + 1.4*y**2)/1.8**2)
+        self.preConv /= self.preConv.sum()
+        self.svar, self.tvar = 3.0, 1.7
+        self.task = DecorrelateALKernelTask()
+
+    def makePlane(self, shape, mean, bad):
+        """Make an image of noise with a few pixels that are not finite."""
+        plane = self.rng.normal(mean, 1.0, shape).astype(np.float32)
+        if bad:
+            plane[20:23, 30:40] = np.nan
+            plane[50, 10] = np.inf
+        return plane
+
+    def fullCorrection(self, preConv):
+        """Return the correction and both overall kernels for the full plane.
+        """
+        shape = self.task.freqSpaceShape
+        kft = np.fft.fft2(self.task.padCenterOriginArray(self.kappa, shape))
+        norm = self.svar + self.tvar*self.kappa.sum()**2
+        if preConv is None:
+            correction = np.sqrt(norm/(self.svar + self.tvar*np.abs(kft)**2))
+            return correction, correction, kft*correction
+        preFt = np.fft.fft2(self.task.padCenterOriginArray(preConv, shape))
+        correction = norm/(self.svar + self.tvar*np.abs(kft)**2/np.abs(preFt)**2)
+        return correction, np.conj(preFt)*correction, kft*correction
+
+    def fullConvolve(self, transform, image, fill):
+        """Multiply the transform of an image by ``transform``."""
+        filled = np.where(np.isfinite(image), image, fill).astype(float)
+        padded = self.task.padCenterOriginArray(filled, self.task.freqSpaceShape)
+        result = np.fft.ifft2(np.fft.fft2(padded)*transform).real
+        result = self.task.padCenterOriginArray(result, image.shape, useInverse=True)
+        return np.where(np.isfinite(image), result, image)
+
+    def testFrequencySpaceShape(self):
+        """Test that the size of the transform is even, large enough and has
+        small prime factors.
+        """
+        for size in (4004, 4072, 4096, 4176, 2048, 501, 60):
+            for kernelSize in (15, 21, 35, 41):
+                with self.subTest(size=size, kernelSize=kernelSize):
+                    self.task.computeCommonShape((kernelSize, kernelSize), (13, 13), (size, size + 1))
+                    for length, minimum in zip(self.task.freqSpaceShape,
+                                               (size + kernelSize - 1, size + kernelSize)):
+                        self.assertGreaterEqual(length, minimum)
+                        self.assertLess(length, 1.1*minimum + 2)
+                        self.assertEqual(length % 2, 0)
+                        for factor in (2, 3, 5, 7, 11):
+                            while length % factor == 0:
+                                length //= factor
+                        self.assertEqual(length, 1)
+
+    def testCorrection(self):
+        """Test the corrected image and both ways to get the variance plane."""
+        for preConv in (None, self.preConv):
+            for shape in ((120, 91), (87, 100)):
+                for bad in (False, True):
+                    with self.subTest(preConv=preConv is not None, shape=shape, bad=bad):
+                        image = self.makePlane(shape, 0.0, bad)
+                        variances = (self.makePlane(shape, 30.0, bad), self.makePlane(shape, 17.0, bad))
+                        self.task.computeCommonShape(self.kappa.shape, self.preConv.shape, shape)
+                        if preConv is None:
+                            result = self.task.computeDiffimCorrection(self.kappa, self.svar, self.tvar)
+                        else:
+                            result = self.task.computeScoreCorrection(self.kappa, self.svar, self.tvar,
+                                                                      preConv)
+                        correction, *kernels = self.fullCorrection(preConv)
+
+                        corrected = self.task.computeCorrectedImage(result.corrft, image)
+                        self.assertEqual(corrected.shape, shape)
+                        finite = np.isfinite(image)
+                        expected = self.fullConvolve(correction, image, np.mean(image[finite]))
+                        np.testing.assert_allclose(corrected, expected, atol=2e-5, rtol=0)
+
+                        estimated = self.task.estimateVariancePlane(*variances, result.cnft, result.crft)
+                        weights = [np.mean(np.abs(kernel)**2) for kernel in kernels]
+                        np.testing.assert_allclose(
+                            estimated, variances[0]*weights[0] + variances[1]*weights[1], rtol=1e-6)
+
+                        propagated = self.task.calculateVariancePlane(
+                            *variances, self.svar, self.tvar, result.cnft, result.crft)
+                        squares = [np.fft.fft2(np.fft.ifft2(kernel).real**2) for kernel in kernels]
+                        np.testing.assert_allclose(
+                            propagated,
+                            self.fullConvolve(squares[0], variances[0], self.svar)
+                            + self.fullConvolve(squares[1], variances[1], self.tvar),
+                            rtol=1e-5)
+
+
 class MemoryTester(lsst.utils.tests.MemoryTestCase):
     pass
 

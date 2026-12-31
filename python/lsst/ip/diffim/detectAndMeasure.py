@@ -1588,7 +1588,9 @@ class DetectAndMeasureTask(lsst.pipe.base.PipelineTask):
             Final selection of sources that was used for psf matching.
         """
         mask = difference.mask
-        badPix = (mask.array & mask.getPlaneBitMask(self.config.detection.excludeMaskPlanes)) > 0
+        presentPlanes = [mp for mp in self.config.badMaskPlanes
+                         if mp in mask.getMaskPlaneDict()]
+        badPix = (mask.array & mask.getPlaneBitMask(presentPlanes)) > 0
         self.metadata["nGoodPixels"] = np.sum(~badPix)
         self.metadata["nBadPixels"] = np.sum(badPix)
         detPosPix = (mask.array & mask.getPlaneBitMask("DETECTED")) > 0
