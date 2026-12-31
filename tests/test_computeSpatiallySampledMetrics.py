@@ -26,10 +26,14 @@ import astropy.units as u
 import numpy as np
 
 import lsst.afw.cameraGeom.testUtils
+import lsst.afw.geom
 import lsst.afw.image
+import lsst.afw.math
 import lsst.afw.table
 from lsst.daf.butler import DimensionUniverse
+import lsst.geom
 import lsst.ip.diffim
+import lsst.meas.algorithms
 import lsst.utils.tests
 from lsst.images import DifferenceImage, VisitImage
 from lsst.images.convolution_kernels import ImageBasisConvolutionKernel
@@ -94,6 +98,63 @@ class ComputeSpatiallySampledMetricsTest(lsst.utils.tests.TestCase):
         self.assertGreater(len(metrics), 0)
         self.assertTrue(np.all(metrics[f"{missing.lower()}_mask_fraction"] == 0))
         self.assertTrue(np.all(np.isfinite(metrics[f"{present.lower()}_mask_fraction"])))
+
+    def testDipoles(self):
+        """Test the mean direction and separation of dipoles, whose angles and
+        lengths in the table are a position angle in degrees and arcseconds.
+        """
+        self.science.setWcs(lsst.afw.geom.makeSkyWcs(
+            lsst.geom.Box2D(self.science.getBBox()).getCenter(),
+            lsst.geom.SpherePoint(150, 40, lsst.geom.degrees),
+            lsst.afw.geom.makeCdMatrix(0.2*lsst.geom.arcseconds, 35*lsst.geom.degrees, True)))
+        wcs = self.science.wcs
+        bbox = lsst.geom.Box2D(self.science.getBBox())
+        direction, spread, separation = 2.0, 0.3, 3.0
+        for offset in (-spread, spread):
+            for x in np.arange(bbox.getMinX() + 5, bbox.getMaxX(), 40):
+                for y in np.arange(bbox.getMinY() + 5, bbox.getMaxY(), 40):
+                    step = lsst.geom.Extent2D(separation*np.cos(direction + offset),
+                                              separation*np.sin(direction + offset))
+                    start, end = wcs.pixelToSky([lsst.geom.Point2D(x, y), lsst.geom.Point2D(x, y) + step])
+                    record = self.diaSources.addNew()
+                    record["x"], record["y"] = x, y
+                    record["isDipole"] = True
+                    positionAngle = 90*lsst.geom.degrees - start.bearingTo(end)
+                    record["dipoleAngle"] = positionAngle.wrapCtr().asDegrees()
+                    record["dipoleLength"] = start.separation(end).asArcseconds()
+
+        metrics = self._run()
+
+        self.assertGreater(len(metrics), 0)
+        self.assertFloatsAlmostEqual(np.array(metrics["dipole_direction"]),
+                                     np.full(len(metrics), direction, dtype=np.float32), atol=1e-3)
+        self.assertFloatsAlmostEqual(np.array(metrics["dipole_separation"]),
+                                     np.full(len(metrics), 0.6, dtype=np.float32), rtol=1e-3)
+        self.assertEqual(metrics["dipole_direction"].unit, u.radian)
+        self.assertEqual(metrics["dipole_separation"].unit, u.arcsecond)
+
+    def testPsfMatchResidual(self):
+        """Test that the residual is zero for a kernel without symmetry that
+        matches the PSFs, if the kernel is applied as in the subtraction.
+        """
+        templatePsf = lsst.meas.algorithms.SingleGaussianPsf(31, 31, 2.0)
+        y, x = np.mgrid[-7:8, -7:8]
+        kernelImage = lsst.afw.image.ImageD(15, 15)
+        kernelImage.array[:] = np.exp(-0.5*((x - 1.0)**2 + y**2)/1.2**2) + 0.3*(x == 3)*(y == -2)
+        kernelImage.array /= kernelImage.array.sum()
+        kernel = lsst.afw.math.FixedKernel(kernelImage)
+
+        psfImage = templatePsf.computeKernelImage(lsst.geom.Point2D(0, 0))
+        padded = lsst.afw.image.ImageD(61, 61)
+        padded.array[15:46, 15:46] = psfImage.array
+        matched = lsst.afw.image.ImageD(61, 61)
+        lsst.afw.math.convolve(matched, padded, kernel, lsst.afw.math.ConvolutionControl())
+        scienceImage = lsst.afw.image.ImageD(31, 31)
+        scienceImage.array[:] = matched.array[15:46, 15:46]
+        sciencePsf = lsst.meas.algorithms.KernelPsf(lsst.afw.math.FixedKernel(scienceImage))
+
+        task = lsst.ip.diffim.SpatiallySampledMetricsTask()
+        self.assertLess(task._psfMatchResidualNorm(kernel, sciencePsf, templatePsf, 0.0, 0.0), 1e-4)
 
     def testConnections(self):
         """``image_type`` sets the storage class of the image and kernel

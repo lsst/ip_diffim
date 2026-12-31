@@ -159,12 +159,12 @@ class SpatiallySampledMetricsTask(lsst.pipe.base.PipelineTask):
             units="count/degree^2")
         self.schema.addField(
             "dipole_direction", "F",
-            "Mean dipole orientation.",
+            "Mean dipole orientation in the detector frame.",
             units="radian")
         self.schema.addField(
             "dipole_separation", "F",
             "Mean dipole separation.",
-            units="pixel")
+            units="arcsecond")
         self.schema.addField(
             "template_value", "F",
             "Median of template at location.",
@@ -343,7 +343,7 @@ class SpatiallySampledMetricsTask(lsst.pipe.base.PipelineTask):
         dipoleDensity = len(dipoleSources)/area
 
         if dipoleSources:
-            meanDipoleOrientation = angleMean(dipoleSources["dipoleAngle"])
+            meanDipoleOrientation = angleMean(self._computeDetectorAngles(dipoleSources, science.wcs))
             src.set('dipole_direction', meanDipoleOrientation)
             meanDipoleSeparation = np.mean(dipoleSources["dipoleLength"])
             src.set('dipole_separation', meanDipoleSeparation)
@@ -394,6 +394,33 @@ class SpatiallySampledMetricsTask(lsst.pipe.base.PipelineTask):
                 self._psfMatchResidualNorm(psfMatchingKernel, science.psf, template.psf,
                                            src.get('x'), src.get('y')))
 
+    @staticmethod
+    def _computeDetectorAngles(dipoleSources, wcs):
+        """Convert the position angles of dipoles to angles on the detector.
+
+        Parameters
+        ----------
+        dipoleSources : `lsst.afw.table.SourceCatalog` or `astropy.table.Table`
+            Dipoles with their position (``x`` and ``y``, in pixels) and
+            position angle (``dipoleAngle``, in degrees from north through
+            east).
+        wcs : `lsst.afw.geom.SkyWcs`
+            The WCS of the image.
+
+        Returns
+        -------
+        angles : `numpy.ndarray`
+            Angles in radians, from the x axis towards the y axis.
+        """
+        angles = []
+        for x, y, positionAngle in zip(dipoleSources["x"], dipoleSources["y"], dipoleSources["dipoleAngle"]):
+            start = lsst.geom.Point2D(x, y)
+            # The bearing is measured from east through north.
+            bearing = lsst.geom.Angle(90 - positionAngle, lsst.geom.degrees)
+            end = wcs.skyToPixel(wcs.pixelToSky(start).offset(bearing, 1*lsst.geom.arcseconds))
+            angles.append(np.arctan2(end.y - start.y, end.x - start.x))
+        return np.array(angles)
+
     def _diffimChi2PerPix(self, difference):
         """Robust normalized noise of the difference image.
 
@@ -429,9 +456,10 @@ class SpatiallySampledMetricsTask(lsst.pipe.base.PipelineTask):
     def _psfMatchResidualNorm(self, kernel, sciencePsf, templatePsf, x, y):
         """Relative L2 norm of the PSF-match residual at (x, y).
 
-        Convolves the template PSF with the matching kernel evaluated at
-        (x, y) and compares to the science PSF at the same position, both
-        renormalized to unit sum so the result captures shape mismatch only.
+        Applies the matching kernel evaluated at (x, y) to the template PSF in
+        the way of `lsst.afw.math.convolve`, which does not reflect it, and
+        compares to the science PSF at the same position, both renormalized to
+        unit sum so the result captures shape mismatch only.
         The kernel is assumed to convolve the template.
 
         Returns NaN if either PSF cannot be evaluated at the position or
@@ -446,7 +474,7 @@ class SpatiallySampledMetricsTask(lsst.pipe.base.PipelineTask):
 
         kImage = afwImage.ImageD(kernel.getDimensions())
         kernel.computeImage(kImage, doNormalize=True, x=x, y=y)
-        matched = scipy.signal.fftconvolve(psfTmp, kImage.array, mode='same')
+        matched = scipy.signal.correlate(psfTmp, kImage.array, mode='same', method='fft')
 
         matchedSum = matched.sum()
         psfSciSum = psfSci.sum()
